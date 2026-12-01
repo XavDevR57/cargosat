@@ -1,0 +1,715 @@
+//! Menu pages: main menu, game loading (file browser), controller
+//! configuration and options.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use cargosat_core::{CartKind, Region};
+use winit::keyboard::KeyCode;
+
+use crate::config::{self, EntryKind, RegionPref};
+use crate::input::{self, Device, BUTTONS, NUM_BUTTONS};
+use crate::ui::{self, Layout, ListState, Page, Row};
+use crate::App;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Screen {
+    Main,
+    Load,
+    Controller,
+    Options,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Action {
+    Resume,
+    GoMain,
+    GoLoad,
+    GoController,
+    GoOptions,
+    Reset,
+    Quit,
+    SystemDialog,
+    BiosOnly,
+    Open(PathBuf),
+    Enter(Option<PathBuf>),
+    Port,
+    Device,
+    Bind(usize),
+    BindAll,
+    ResetBindings,
+    Region,
+    Cart,
+    Frameskip,
+    ShowFps,
+    Volume,
+    Fullscreen,
+    Touch,
+    PickBios,
+}
+
+impl Action {
+    fn adjustable(&self) -> bool {
+        matches!(
+            self,
+            Action::Port
+                | Action::Device
+                | Action::Region
+                | Action::Cart
+                | Action::Frameskip
+                | Action::ShowFps
+                | Action::Volume
+                | Action::Fullscreen
+                | Action::Touch
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    Accept,
+    Left,
+    Right,
+}
+
+pub struct Capture {
+    pub port: usize,
+    pub device: Device,
+    pub btn: usize,
+    pub chain: bool,
+    ignore: Vec<String>,
+    started: Instant,
+}
+
+const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub struct MenuState {
+    pub screen: Screen,
+    pub list: ListState,
+    /// Browser directory; None lists the roots (drives).
+    pub dir: Option<PathBuf>,
+    pub entries: Vec<(PathBuf, EntryKind)>,
+    pub port: usize,
+    pub device: Device,
+    pub capture: Option<Capture>,
+}
+
+impl MenuState {
+    pub fn new(screen: Screen) -> MenuState {
+        MenuState {
+            screen,
+            list: ListState::default(),
+            dir: None,
+            entries: Vec::new(),
+            port: 0,
+            device: Device::Keyboard,
+            capture: None,
+        }
+    }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b {
+        "< Yes >"
+    } else {
+        "< No >"
+    }
+}
+
+fn file_label(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+fn stem(p: &Path) -> String {
+    p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+impl App {
+    // ------------------------------------------------------------------
+    // Opening / closing
+    // ------------------------------------------------------------------
+
+    pub(crate) fn open_menu(&mut self, screen: Screen) {
+        if self.menu.is_none() {
+            self.menu = Some(MenuState::new(screen));
+            self.fast_forward = false;
+            self.touch.clear();
+            if let Some(a) = &self.audio {
+                a.clear();
+            }
+            self.save_backup();
+        }
+        self.goto(screen);
+        self.update_title();
+    }
+
+    fn goto(&mut self, screen: Screen) {
+        let from = self.menu.as_ref().map(|m| m.screen);
+        if screen == Screen::Load {
+            let dir = self.default_browse_dir();
+            self.set_dir(dir);
+        }
+        if let Some(m) = self.menu.as_mut() {
+            m.screen = screen;
+            m.list = ListState::default();
+            m.capture = None;
+        }
+        if screen == Screen::Main {
+            let back_to = match from {
+                Some(Screen::Load) => Some(Action::GoLoad),
+                Some(Screen::Controller) => Some(Action::GoController),
+                Some(Screen::Options) => Some(Action::GoOptions),
+                _ => None,
+            };
+            if let Some(a) = back_to {
+                self.focus_action(&a);
+            }
+        }
+        self.fix_focus();
+    }
+
+    pub(crate) fn close_menu(&mut self) {
+        if self.sys.is_none() {
+            return;
+        }
+        self.menu = None;
+        self.next_frame = Instant::now();
+        self.kb.held.clear();
+        if let Some(a) = &self.audio {
+            a.clear();
+        }
+        self.update_title();
+    }
+
+    fn default_browse_dir(&self) -> Option<PathBuf> {
+        if let Some(m) = &self.menu {
+            if m.dir.is_some() {
+                return m.dir.clone();
+            }
+        }
+        if let Some(l) = &self.cfg.last_dir {
+            if l.is_dir() {
+                return Some(l.clone());
+            }
+        }
+        self.plat.data_dirs.iter().find(|d| d.is_dir()).cloned()
+    }
+
+    fn set_dir(&mut self, dir: Option<PathBuf>) {
+        let entries = match &dir {
+            Some(d) => config::browse(d),
+            None => config::roots().into_iter().map(|r| (r, EntryKind::Dir)).collect(),
+        };
+        if let Some(m) = self.menu.as_mut() {
+            m.dir = dir;
+            m.entries = entries;
+            m.list = ListState::default();
+        }
+    }
+
+    fn focus_action(&mut self, a: &Action) {
+        let page = self.build_page();
+        if let Some(i) = page.rows.iter().position(|r| r.action.as_ref() == Some(a)) {
+            if let Some(m) = self.menu.as_mut() {
+                m.list.focus = i;
+            }
+        }
+    }
+
+    pub(crate) fn fix_focus(&mut self) {
+        let page = self.build_page();
+        let l = self.menu_layout(&page);
+        if let Some(m) = self.menu.as_mut() {
+            m.list.fix(&page.rows, l.visible);
+        }
+    }
+
+    pub(crate) fn menu_layout(&self, page: &Page<Action>) -> Layout {
+        let (w, h) = self.window_size();
+        ui::layout(page, w, h)
+    }
+
+    // ------------------------------------------------------------------
+    // Pages
+    // ------------------------------------------------------------------
+
+    pub(crate) fn build_page(&self) -> Page<Action> {
+        let Some(m) = &self.menu else {
+            return Page { title: String::new(), lines: Vec::new(), rows: Vec::new(), hint: String::new(), banner: None };
+        };
+        match m.screen {
+            Screen::Main => self.page_main(),
+            Screen::Load => self.page_load(m),
+            Screen::Controller => self.page_controller(m),
+            Screen::Options => self.page_options(),
+        }
+    }
+
+    fn bios_label(&self) -> String {
+        match &self.cfg.bios {
+            Some(b) => file_label(b),
+            None => "not found".into(),
+        }
+    }
+
+    fn page_main(&self) -> Page<Action> {
+        let mut lines = Vec::new();
+        if self.sys.is_some() {
+            lines.push(format!("Now playing: {}", self.game_name));
+        }
+        if self.cfg.bios.is_some() {
+            lines.push(format!("BIOS: {}", self.bios_label()));
+        } else {
+            lines.push("BIOS not found: pick it in \"Load a game\" or drop it here.".into());
+        }
+        let mut rows = Vec::new();
+        if self.sys.is_some() {
+            rows.push(Row::button("Resume game", Action::Resume));
+            rows.push(Row::button("Restart the console", Action::Reset));
+        }
+        rows.push(Row::button("Load a game", Action::GoLoad));
+        rows.push(Row::button("Configure the controller", Action::GoController));
+        rows.push(Row::button("Options", Action::GoOptions));
+        if self.plat.file_dialogs {
+            rows.push(Row::button("Quit", Action::Quit));
+        }
+        let hint = if self.sys.is_some() {
+            "Arrows: navigate   Enter: select   Esc: back to game"
+        } else {
+            "Arrows: navigate   Enter: select"
+        };
+        Page { title: "CargoSat".into(), lines, rows, hint: hint.into(), banner: None }
+    }
+
+    fn page_load(&self, m: &MenuState) -> Page<Action> {
+        let mut rows = Vec::new();
+        rows.push(Row::section("Shortcuts"));
+        if self.plat.file_dialogs {
+            rows.push(Row::button("Open with the system file browser…", Action::SystemDialog));
+        }
+        rows.push(Row::button("Start without a disc (BIOS menu)", Action::BiosOnly));
+        if !self.cfg.recent.is_empty() {
+            rows.push(Row::section("Recent games"));
+            for r in &self.cfg.recent {
+                let folder = r.parent().map(file_label).unwrap_or_default();
+                rows.push(Row::value(stem(r), folder, Action::Open(r.clone())).color(ui::DIM));
+            }
+        }
+        rows.push(Row::section("Browse"));
+        if let Some(d) = &m.dir {
+            rows.push(Row::button(".. (parent folder)", Action::Enter(d.parent().map(Path::to_path_buf))));
+        }
+        for (p, kind) in &m.entries {
+            match kind {
+                EntryKind::Dir => {
+                    let name = if m.dir.is_none() { p.display().to_string() } else { file_label(p) };
+                    rows.push(Row::value(format!("[{name}]"), "folder", Action::Enter(Some(p.clone()))).color(ui::DIM));
+                }
+                EntryKind::Disc => {
+                    let ext = p.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+                    rows.push(Row::value(stem(p), ext, Action::Open(p.clone())));
+                }
+                EntryKind::Bios => {
+                    rows.push(Row::value(file_label(p), "BIOS", Action::Open(p.clone())).color(ui::WARN));
+                }
+            }
+        }
+        if m.entries.is_empty() {
+            rows.push(Row::info("(no games or folders here)"));
+        }
+        let where_ = match &m.dir {
+            Some(d) => d.display().to_string(),
+            None => "Locations".into(),
+        };
+        Page {
+            title: "Load a game".into(),
+            lines: vec![format!("Folder: {where_}"), "Formats: CUE/BIN, ISO, BIN. A 512 KB file is treated as a BIOS.".into()],
+            rows,
+            hint: "Enter: open   Backspace: parent folder   Esc: menu".into(),
+            banner: None,
+        }
+    }
+
+    pub(crate) fn port_pressed(&self, port: usize) -> u16 {
+        let pad = self.pad_snaps.get(port).map(|s| &s.active[..]);
+        self.cfg.bindings.port_state(port, &self.kb.held, pad)
+    }
+
+    fn page_controller(&self, m: &MenuState) -> Page<Action> {
+        let mut rows = Vec::new();
+        rows.push(Row::value("Console port", format!("< Port {} >", m.port + 1), Action::Port));
+        let dev = match m.device {
+            Device::Keyboard => "< Keyboard >",
+            Device::Gamepad => "< Gamepad >",
+        };
+        rows.push(Row::value("Device", dev, Action::Device));
+        match (m.device, self.pad_snaps.get(m.port)) {
+            (Device::Gamepad, Some(s)) => rows.push(Row::info(format!("Gamepad detected: {}", s.name))),
+            (Device::Gamepad, None) => rows.push(Row::info(if self.plat.file_dialogs {
+                "No gamepad connected for this port (the 1st gamepad goes to port 1, the 2nd to port 2)."
+            } else {
+                "Physical gamepads: not supported on this platform."
+            })),
+            (Device::Keyboard, _) => rows.push(Row::info("Test: pressed buttons are shown in green.")),
+        }
+        rows.push(Row::section("Saturn pad buttons"));
+        let pressed = self.port_pressed(m.port);
+        for (i, d) in BUTTONS.iter().enumerate() {
+            let names = self.cfg.bindings.get(m.port, m.device, i);
+            let capturing = m.capture.as_ref().map(|c| c.btn == i).unwrap_or(false);
+            let (value, color) = if capturing {
+                ("…".to_string(), ui::WARN)
+            } else if names.is_empty() {
+                ("(none)".to_string(), ui::DIM)
+            } else {
+                let v = names.iter().map(|n| input::pretty(m.device, n)).collect::<Vec<_>>().join(" / ");
+                (v, if pressed & d.bit != 0 { ui::GOOD } else { ui::VALUE })
+            };
+            rows.push(Row::value(d.label, value, Action::Bind(i)).color(color));
+        }
+        rows.push(Row::section("Actions"));
+        rows.push(Row::button("Configure all buttons in a row", Action::BindAll));
+        rows.push(Row::button("Restore this port's default settings", Action::ResetBindings));
+        rows.push(Row::button("Back", Action::GoMain));
+        let banner = m.capture.as_ref().map(|c| {
+            let what = match c.device {
+                Device::Keyboard => "a key",
+                Device::Gamepad => "a gamepad button",
+            };
+            let progress = if c.chain { format!("   ({}/{})", c.btn + 1, NUM_BUTTONS) } else { String::new() };
+            (
+                format!("Press {what} for \"{}\"", BUTTONS[c.btn].label),
+                format!("Esc: cancel   Del: clear{progress}"),
+            )
+        });
+        Page {
+            title: "Controller setup".into(),
+            lines: vec!["Choose a button, then press the key or gamepad button you want.".into()],
+            rows,
+            hint: "Enter: change   Del: clear   Left/Right: port or device   Esc: menu".into(),
+            banner,
+        }
+    }
+
+    fn page_options(&self) -> Page<Action> {
+        let region = match self.cfg.region {
+            RegionPref::Auto => "< Automatic >",
+            RegionPref::Fixed(Region::Japan) => "< Japan >",
+            RegionPref::Fixed(Region::NorthAmerica) => "< North America >",
+            RegionPref::Fixed(Region::Europe) => "< Europe (PAL) >",
+        };
+        let cart = match self.cfg.cart {
+            CartKind::Ram4MB => "< 4 MB RAM >",
+            CartKind::Ram1MB => "< 1 MB RAM >",
+            CartKind::None => "< None >",
+        };
+        let mut rows = vec![
+            Row::value("Console region", region, Action::Region),
+            Row::value("Expansion cartridge", cart, Action::Cart),
+            Row::value("Skip frames when the machine is slow", yes_no(self.cfg.frameskip), Action::Frameskip),
+            Row::value("Show frames per second", yes_no(self.cfg.show_fps), Action::ShowFps),
+            Row::value("Volume", format!("< {}% >", self.cfg.volume), Action::Volume),
+        ];
+        if self.plat.file_dialogs {
+            let fs = self.window.as_ref().map(|w| w.fullscreen().is_some()).unwrap_or(false);
+            rows.push(Row::value("Fullscreen", yes_no(fs), Action::Fullscreen));
+        }
+        rows.push(Row::value("On-screen touch controls", yes_no(self.touch.enabled), Action::Touch));
+        rows.push(Row::value("BIOS", self.bios_label(), Action::PickBios).color(if self.cfg.bios.is_some() { ui::VALUE } else { ui::WARN }));
+        rows.push(Row::info("Region and cartridge take effect the next time a game is started."));
+        rows.push(Row::button("Back", Action::GoMain));
+        Page {
+            title: "Options".into(),
+            lines: Vec::new(),
+            rows,
+            hint: "Left/Right or Enter: change value   Esc: menu".into(),
+            banner: None,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Input
+    // ------------------------------------------------------------------
+
+    fn focused_action(&self) -> Option<Action> {
+        let m = self.menu.as_ref()?;
+        let page = self.build_page();
+        page.rows.get(m.list.focus).and_then(|r| r.action.clone())
+    }
+
+    pub(crate) fn menu_step(&mut self, delta: i32) {
+        let page = self.build_page();
+        let l = self.menu_layout(&page);
+        if let Some(m) = self.menu.as_mut() {
+            m.list.step(&page.rows, delta, l.visible);
+        }
+    }
+
+    pub(crate) fn menu_scroll(&mut self, delta: i32) {
+        let page = self.build_page();
+        let l = self.menu_layout(&page);
+        if let Some(m) = self.menu.as_mut() {
+            m.list.scroll_by(&page.rows, delta, l.visible);
+        }
+    }
+
+    pub(crate) fn menu_trigger(&mut self, t: Trigger) {
+        if let Some(a) = self.focused_action() {
+            self.activate(a, t);
+        }
+    }
+
+    pub(crate) fn menu_back(&mut self) {
+        let Some(m) = self.menu.as_mut() else { return };
+        if m.capture.is_some() {
+            m.capture = None;
+            return;
+        }
+        match m.screen {
+            Screen::Main => self.close_menu(),
+            Screen::Load => {
+                if let Some(d) = m.dir.clone() {
+                    self.set_dir(d.parent().map(Path::to_path_buf));
+                    self.fix_focus();
+                } else {
+                    self.goto(Screen::Main);
+                }
+            }
+            _ => self.goto(Screen::Main),
+        }
+    }
+
+    /// Mouse/touch position; returns the selectable row under it.
+    pub(crate) fn menu_row_at(&self, x: f32, y: f32) -> Option<usize> {
+        let m = self.menu.as_ref()?;
+        let page = self.build_page();
+        let l = self.menu_layout(&page);
+        ui::row_at(&page, &l, &m.list, x, y)
+    }
+
+    pub(crate) fn menu_hover(&mut self, x: f32, y: f32) {
+        if self.menu.as_ref().map(|m| m.capture.is_some()).unwrap_or(true) {
+            return;
+        }
+        if let Some(i) = self.menu_row_at(x, y) {
+            if let Some(m) = self.menu.as_mut() {
+                m.list.focus = i;
+            }
+        }
+    }
+
+    pub(crate) fn menu_click(&mut self, x: f32, y: f32) {
+        if self.menu.as_ref().map(|m| m.capture.is_some()).unwrap_or(true) {
+            return;
+        }
+        if let Some(i) = self.menu_row_at(x, y) {
+            if let Some(m) = self.menu.as_mut() {
+                m.list.focus = i;
+            }
+            self.menu_trigger(Trigger::Accept);
+        }
+    }
+
+    /// Keyboard in menus. Returns true if the key was used.
+    pub(crate) fn menu_key(&mut self, code: KeyCode) -> bool {
+        if self.menu.as_ref().map(|m| m.capture.is_some()).unwrap_or(false) {
+            self.capture_key(code);
+            return true;
+        }
+        let page_rows = {
+            let page = self.build_page();
+            self.menu_layout(&page).visible as i32
+        };
+        match code {
+            KeyCode::ArrowUp => self.menu_step(-1),
+            KeyCode::ArrowDown => self.menu_step(1),
+            KeyCode::PageUp => self.menu_scroll(-page_rows),
+            KeyCode::PageDown => self.menu_scroll(page_rows),
+            KeyCode::ArrowLeft => self.menu_trigger(Trigger::Left),
+            KeyCode::ArrowRight => self.menu_trigger(Trigger::Right),
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => self.menu_trigger(Trigger::Accept),
+            KeyCode::Escape => {
+                let screen = self.menu.as_ref().map(|m| m.screen);
+                if screen == Some(Screen::Load) {
+                    self.goto(Screen::Main);
+                } else {
+                    self.menu_back();
+                }
+            }
+            KeyCode::Backspace => self.menu_back(),
+            KeyCode::Delete => {
+                if let Some(Action::Bind(i)) = self.focused_action() {
+                    let (port, dev) = self.menu.as_ref().map(|m| (m.port, m.device)).unwrap();
+                    self.cfg.bindings.set(port, dev, i, Vec::new());
+                    self.cfg.save();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // ------------------------------------------------------------------
+    // Actions
+    // ------------------------------------------------------------------
+
+    pub(crate) fn activate(&mut self, a: Action, t: Trigger) {
+        if !a.adjustable() && t != Trigger::Accept {
+            return;
+        }
+        let d: i32 = if t == Trigger::Left { -1 } else { 1 };
+        match a {
+            Action::Resume => self.close_menu(),
+            Action::GoMain => self.goto(Screen::Main),
+            Action::GoLoad => self.goto(Screen::Load),
+            Action::GoController => self.goto(Screen::Controller),
+            Action::GoOptions => self.goto(Screen::Options),
+            Action::Reset => {
+                if let Some(sys) = self.sys.as_mut() {
+                    sys.reset();
+                }
+                self.close_menu();
+                self.say("Console restarted");
+            }
+            Action::Quit => self.quit = true,
+            Action::SystemDialog => self.open_dialog(),
+            Action::BiosOnly => self.boot(None),
+            Action::Open(p) => self.open_file(p),
+            Action::Enter(dir) => {
+                self.set_dir(dir);
+                self.fix_focus();
+            }
+            Action::Port => {
+                if let Some(m) = self.menu.as_mut() {
+                    m.port ^= 1;
+                }
+            }
+            Action::Device => {
+                if let Some(m) = self.menu.as_mut() {
+                    m.device = if m.device == Device::Keyboard { Device::Gamepad } else { Device::Keyboard };
+                }
+            }
+            Action::Bind(i) => self.start_capture(i, false),
+            Action::BindAll => self.start_capture(0, true),
+            Action::ResetBindings => {
+                if let Some(port) = self.menu.as_ref().map(|m| m.port) {
+                    self.cfg.bindings.reset_port(port);
+                    self.cfg.save();
+                    self.say(format!("Default settings restored for port {}", port + 1));
+                }
+            }
+            Action::Region => {
+                const ORDER: [RegionPref; 4] = [
+                    RegionPref::Auto,
+                    RegionPref::Fixed(Region::Japan),
+                    RegionPref::Fixed(Region::NorthAmerica),
+                    RegionPref::Fixed(Region::Europe),
+                ];
+                let i = ORDER.iter().position(|r| *r == self.cfg.region).unwrap_or(0) as i32;
+                self.cfg.region = ORDER[(i + d).rem_euclid(4) as usize];
+                self.cfg.save();
+            }
+            Action::Cart => {
+                const ORDER: [CartKind; 3] = [CartKind::Ram4MB, CartKind::Ram1MB, CartKind::None];
+                let i = ORDER.iter().position(|c| *c == self.cfg.cart).unwrap_or(0) as i32;
+                self.cfg.cart = ORDER[(i + d).rem_euclid(3) as usize];
+                self.cfg.save();
+            }
+            Action::Frameskip => {
+                self.cfg.frameskip = !self.cfg.frameskip;
+                self.cfg.save();
+            }
+            Action::ShowFps => {
+                self.cfg.show_fps = !self.cfg.show_fps;
+                self.cfg.save();
+            }
+            Action::Volume => {
+                let v = self.cfg.volume as i32 + d * 10;
+                self.cfg.volume = if v > 100 && t == Trigger::Accept { 0 } else { v.clamp(0, 100) as u32 };
+                if let Some(a) = &self.audio {
+                    a.set_volume(self.cfg.volume);
+                }
+                self.cfg.save();
+            }
+            Action::Fullscreen => self.toggle_fullscreen(),
+            Action::Touch => {
+                self.touch.enabled = !self.touch.enabled;
+                self.cfg.touch_overlay = Some(self.touch.enabled);
+                self.cfg.save();
+            }
+            Action::PickBios => self.pick_bios(),
+        }
+    }
+
+    fn start_capture(&mut self, btn: usize, chain: bool) {
+        let ignore = self.active_pad_inputs();
+        let row = {
+            let page = self.build_page();
+            page.rows.iter().position(|r| r.action == Some(Action::Bind(btn)))
+        };
+        if let Some(m) = self.menu.as_mut() {
+            m.capture = Some(Capture { port: m.port, device: m.device, btn, chain, ignore, started: Instant::now() });
+            if let Some(r) = row {
+                m.list.focus = r;
+            }
+        }
+        self.fix_focus();
+    }
+
+    fn active_pad_inputs(&self) -> Vec<String> {
+        self.pad_snaps.iter().flat_map(|s| s.active.iter().cloned()).collect()
+    }
+
+    fn finish_capture(&mut self, names: Option<Vec<String>>) {
+        let Some(c) = self.menu.as_mut().and_then(|m| m.capture.take()) else { return };
+        if let Some(n) = names {
+            self.cfg.bindings.set(c.port, c.device, c.btn, n);
+            self.cfg.save();
+            if c.chain && c.btn + 1 < NUM_BUTTONS {
+                self.start_capture(c.btn + 1, true);
+                return;
+            }
+            if c.chain {
+                self.say("All buttons are configured");
+            }
+        }
+    }
+
+    fn capture_key(&mut self, code: KeyCode) {
+        let dev = match self.menu.as_ref().and_then(|m| m.capture.as_ref()) {
+            Some(c) => c.device,
+            None => return,
+        };
+        match code {
+            KeyCode::Escape => {
+                if let Some(m) = self.menu.as_mut() {
+                    m.capture = None;
+                }
+            }
+            KeyCode::Delete => self.finish_capture(Some(Vec::new())),
+            _ if dev == Device::Keyboard => self.finish_capture(Some(vec![input::key_name(code)])),
+            _ => {}
+        }
+    }
+
+    /// Called every frame while the menu is open: gamepad capture and timeout.
+    pub(crate) fn capture_poll(&mut self) {
+        let active = self.active_pad_inputs();
+        let Some(c) = self.menu.as_mut().and_then(|m| m.capture.as_mut()) else { return };
+        let timed_out = c.started.elapsed() > CAPTURE_TIMEOUT;
+        c.ignore.retain(|n| active.contains(n));
+        let found = if c.device == Device::Gamepad { active.iter().find(|n| !c.ignore.contains(n)).cloned() } else { None };
+        if timed_out {
+            if let Some(m) = self.menu.as_mut() {
+                m.capture = None;
+            }
+            self.say("Timed out: no input received");
+        } else if let Some(n) = found {
+            self.finish_capture(Some(vec![n]));
+        }
+    }
+
+    pub(crate) fn capturing(&self) -> bool {
+        self.menu.as_ref().map(|m| m.capture.is_some()).unwrap_or(false)
+    }
+}

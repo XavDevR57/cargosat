@@ -1,0 +1,135 @@
+# CargoSat
+
+CargoSat is a Sega Saturn emulator written in Rust, for Windows, Linux and Android.
+
+- Emulation core with no external dependencies (`crates/core`).
+- Lightweight, fast frontend (`crates/app`): software rendering, no GPU required.
+- License: GPL-3.0-or-later (see `LICENSE`). Part of the logic is ported from
+  Mednafen (GPL-2+) and Ymir (GPL-3).
+
+## What you need
+
+- **A Saturn BIOS** (512 KB file, e.g. `sega_101.bin`, `mpr-17933.bin`).
+  It is not included: dump it from your own console.
+- Your games as `.cue` + `.bin`, `.iso`, or a single `.bin`. Compressed formats
+  (CHD, etc.) are not supported yet.
+
+## Building
+
+Recent stable Rust (tested with 1.93):
+
+```
+cargo build --release
+```
+
+The executable is `target/release/cargosat` (`cargosat.exe` on Windows).
+
+On Linux, first install: `libasound2-dev libudev-dev libgtk-3-dev pkg-config`
+(Debian/Ubuntu package names).
+
+### Android
+
+Requirements: Android SDK + NDK, `cargo install cargo-apk`, then:
+
+```
+rustup target add aarch64-linux-android armv7-linux-androideabi
+cargo apk build --release -p cargosat --lib
+```
+
+Copy the BIOS and your games to
+`Android/data/org.cargosat.emu/files/` (reachable over USB) or to `/sdcard/Saturn/`.
+
+## Usage
+
+At startup the **main menu** is shown. It can be driven with the mouse (click, wheel,
+right-click = back), the keyboard (arrows, Enter, Escape), a gamepad (D-pad, A = confirm,
+B = back) or touch (drag to scroll). In game, **Escape** (or Select/Guide on a gamepad,
+or the on-screen MENU button) pauses the game and reopens the menu.
+
+- **Load a game**: built-in file browser (folders, CUE/ISO/BIN discs,
+  drives on Windows), recent games, the system file dialog, or booting without a disc
+  (BIOS menu). Choosing a 512 KB file registers it as the BIOS.
+- **Configure the controller**: pick the port (1 or 2) and the device (keyboard or
+  gamepad) with Left/Right, then a Saturn button. Then press the key or gamepad button
+  you want (Escape cancels, Delete clears). "Configure all buttons in a row" walks
+  through all 13 buttons.
+  Pressed buttons are shown in green, for testing.
+- **Options**: region, cartridge, frame skipping, FPS display, volume, fullscreen,
+  touch controls, BIOS.
+
+You can also run `cargosat game.cue` directly, or drag and drop a game or a BIOS onto
+the window. The BIOS is also searched for automatically (executable folder, current
+folder, configuration folder) or can be passed with `--bios path/bios.bin`.
+The console region is picked automatically from the disc.
+
+Default controls (port 1, can be changed in the menu):
+
+| Key | Action |
+|---|---|
+| Arrows | D-pad |
+| Enter / Space | Start |
+| Z X C | A B C |
+| A S D | X Y Z |
+| Q / E | L / R |
+| Escape | Menu |
+| F1 | Load a game |
+| F2 | Restart the console |
+| F3 | Pause |
+| Tab (hold) | Fast forward |
+| F10 | Show FPS |
+| F11 or Alt+Enter | Fullscreen |
+
+Gamepads (XInput, DirectInput, evdev) are detected automatically: the first one goes to
+port 1, the second to port 2. `cargosat --list-gamepads` prints the detected gamepads
+and the buttons being pressed (diagnostics). On Android, touch controls are drawn over
+the game.
+
+Saves (the console's internal RAM) are written to the configuration folder:
+`%APPDATA%\cargosat` (Windows), `~/.config/cargosat` (Linux).
+
+### Configuration (`config.txt`)
+
+Everything can be set from the menu; the file stays readable and can be edited by hand:
+
+```
+region = auto        # auto, jp, us, eu
+cart = ram4          # 4 MB RAM cartridge (ram4), 1 MB (ram1) or none (none)
+frameskip = true     # skip drawing frames when the machine is too slow
+volume = 100
+p1_key_a = KeyZ                   # keyboard: winit key names (KeyZ, ArrowUp, Enter...)
+p1_key_start = Enter,Space        # several inputs separated by commas
+p1_pad_up = DPadUp,LeftStickY+    # gamepad: buttons and stick directions
+```
+
+## Architecture
+
+| Module | Role |
+|---|---|
+| `sh2.rs` | 2 × SH-2 (interpreter, DIVU, FRT, WDT, DMAC) |
+| `scu.rs` | SCU: interrupts, timers, DMA, DSP |
+| `smpc.rs` | SMPC: commands, INTBACK, clock, gamepads |
+| `vdp1.rs` | VDP1: sprites, polygons, lines, double framebuffer |
+| `vdp2.rs` | VDP2: NBG0-3, RBG0 (rotation), windows, priorities, transparency |
+| `cdblock.rs`, `disc.rs` | CD drive (CD block HLE), CUE/ISO/BIN images, CD audio |
+| `m68k.rs`, `scsp.rs` | 68EC000 + SCSP (32 voices, FM, envelopes, LFO, timers, DMA) |
+| `bus.rs`, `saturn.rs` | Memory map, SCU DMA, per-line scheduler |
+
+Scheduling: both SH-2s advance in 64-cycle slices. The SCSP and the 68k advance one
+sample (44.1 kHz) at a time, and the VDP2 is rendered line by line. VDP1 commands are
+drawn immediately, with a simulated delay before the end-of-drawing interrupt.
+
+## Known limitations
+
+- The SCSP DSP (reverb and effects) is not emulated: the sound is "dry".
+- No emulation of the SH-2 caches (only the cache-as-RAM area is handled) nor of exact
+  bus access timings. Very timing-sensitive games may fail.
+- ROM cartridges (KOF95, Ultraman) and the modem/Netlink are not supported.
+- No compatibility is guaranteed: the emulator has not yet been tested against a real
+  game library.
+
+## Tests
+
+```
+cargo test --release -p cargosat-core
+cargo test --release -p cargosat-core -- --ignored --nocapture   # speed measurement
+```
