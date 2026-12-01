@@ -223,7 +223,7 @@ impl App {
 
     fn update_title(&self) {
         if let Some(w) = &self.window {
-            let mut t = String::from("CargoSat");
+            let mut t = String::from("CargoSat - SEGA Saturn emulator");
             if self.sys.is_some() && !self.game_name.is_empty() {
                 t += " - ";
                 t += &self.game_name;
@@ -643,7 +643,7 @@ impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("CargoSat")
+                .with_title("CargoSat - SEGA Saturn emulator")
                 .with_inner_size(winit::dpi::LogicalSize::new(960.0, 720.0))
                 .with_min_inner_size(winit::dpi::LogicalSize::new(320.0, 240.0));
             match el.create_window(attrs) {
