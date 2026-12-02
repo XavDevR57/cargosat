@@ -216,6 +216,8 @@ pub struct CdBlock {
 
     cdda: std::collections::VecDeque<(i16, i16)>,
     pub irq_out: bool,
+    /// Print every command and its results to stderr (debugging).
+    pub trace: bool,
 }
 
 fn bcd_to_u8(v: u8) -> u32 {
@@ -306,6 +308,7 @@ impl CdBlock {
             scan_counter: 0,
             cdda: std::collections::VecDeque::with_capacity(4096),
             irq_out: false,
+            trace: false,
         }
     }
 
@@ -1041,6 +1044,15 @@ impl CdBlock {
                     self.data[b as usize] = *self.sec_pre;
                     self.last_buf_dest = self.filter_buf(self.cd_dev_conn, b);
                 }
+                if self.trace {
+                    eprintln!(
+                        "CDB sector fad={:X} conn={:02X} -> filter {:02X} free={}",
+                        sector_fad(&self.sec_pre),
+                        self.cd_dev_conn,
+                        self.last_buf_dest,
+                        self.free_count
+                    );
+                }
                 self.sec_pre_in = false;
                 self.trigger_irq(HIRQ_CSCT);
                 if self.free_count == 0 {
@@ -1385,6 +1397,18 @@ impl CdBlock {
     // ------------------------------------------------------------------
 
     fn execute_command(&mut self) {
+        let cd = self.cdata;
+        self.execute_command_inner();
+        if self.trace {
+            let r = self.results;
+            eprintln!(
+                "CDB cmd {:04X} {:04X} {:04X} {:04X} -> {:04X} {:04X} {:04X} {:04X} hirq={:04X}",
+                cd[0], cd[1], cd[2], cd[3], r[0], r[1], r[2], r[3], self.hirq
+            );
+        }
+    }
+
+    fn execute_command_inner(&mut self) {
         let cd = self.cdata;
         let cmd = (cd[0] >> 8) as u8;
         let c0lo = (cd[0] & 0xFF) as u32;

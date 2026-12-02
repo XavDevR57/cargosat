@@ -27,6 +27,8 @@ pub struct Track {
     file: usize,
     /// FAD that corresponds to byte 0 of the file.
     file_base_fad: u32,
+    /// First FAD of this track stored in the file (pregaps may be absent).
+    data_fad: u32,
     sector_size: u32,
 }
 
@@ -107,6 +109,7 @@ impl Disc {
             end_fad: 150 + sectors,
             file: 0,
             file_base_fad: 150,
+            data_fad: 150,
             sector_size,
         };
         Ok(Disc { files: vec![f2], tracks: vec![track], leadout_fad: 150 + sectors })
@@ -225,6 +228,7 @@ impl Disc {
             shift += t.pregap;
             let idx1 = t.index1.unwrap_or(t.index0.unwrap_or(0));
             let start = file_base + idx1 + shift;
+            let first_in_file = t.index0.unwrap_or(idx1).min(idx1);
             tracks.push(Track {
                 number: t.number,
                 mode: t.mode,
@@ -233,6 +237,7 @@ impl Disc {
                 end_fad: 0,
                 file: t.file,
                 file_base_fad: file_base + shift,
+                data_fad: file_base + shift + first_in_file,
                 sector_size: t.sector_size,
             });
             let _ = i;
@@ -256,43 +261,36 @@ impl Disc {
         Ok(Disc { files, tracks, leadout_fad: leadout })
     }
 
+    /// Track owning `fad`; the pregap before INDEX 01 belongs to its track.
     pub fn track_for_fad(&self, fad: u32) -> Option<&Track> {
-        let mut found = None;
-        for t in &self.tracks {
-            if fad >= t.file_base_fad.min(t.start_fad) && fad < t.end_fad.max(t.start_fad + 1) {
-                found = Some(t);
-            }
-            if fad < t.start_fad && found.is_some() {
-                break;
-            }
-        }
-        found.or_else(|| self.tracks.iter().rev().find(|t| fad >= t.start_fad))
+        self.tracks.get(self.track_index_for_fad(fad))
     }
 
     pub fn track_index_for_fad(&self, fad: u32) -> usize {
-        let mut idx = 0;
-        for (i, t) in self.tracks.iter().enumerate() {
-            if fad >= t.start_fad {
-                idx = i;
-            }
-        }
-        idx
+        self.tracks.windows(2).take_while(|w| fad >= w[0].end_fad.min(w[1].start_fad)).count()
     }
 
     /// Read a full 2352-byte raw sector. Returns false when the sector is
     /// outside the image (buffer is then zero-filled).
     pub fn read_raw(&mut self, fad: u32, out: &mut [u8; RAW_SECTOR]) -> bool {
-        let ti = self.track_index_for_fad(fad);
-        let t = match self.tracks.get(ti) {
+        let t = match self.track_for_fad(fad) {
             Some(t) => t.clone(),
             None => {
                 out.fill(0);
                 return false;
             }
         };
-        if fad < t.file_base_fad || fad >= self.leadout_fad {
+        if fad >= self.leadout_fad {
             out.fill(0);
             return false;
+        }
+        if fad < t.data_fad {
+            // Pregap not stored in the image: silence (or an empty data sector).
+            out.fill(0);
+            if t.mode != TrackMode::Audio {
+                Self::write_header(out, fad, if t.mode == TrackMode::Mode2 { 2 } else { 1 });
+            }
+            return true;
         }
         let off = (fad - t.file_base_fad) as u64 * t.sector_size as u64;
         let f = &mut self.files[t.file];
@@ -330,5 +328,42 @@ impl Disc {
 
     pub fn last_track(&self) -> u8 {
         self.tracks.last().map(|t| t.number).unwrap_or(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Single BIN with a data track, a track with a PREGAP absent from the file,
+    /// then a track with an INDEX 00 stored in the file.
+    #[test]
+    fn single_file_cue_with_generated_pregap() {
+        let dir = std::env::temp_dir().join(format!("cargosat-disc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (data, audio2, audio3) = (1000u32, 300u32, 200u32);
+        let mut bin = vec![0u8; ((data + audio2 + audio3) * RAW_SECTOR as u32) as usize];
+        for s in 0..data as usize {
+            bin[s * RAW_SECTOR + 15] = 1;
+        }
+        bin[(data as usize) * RAW_SECTOR] = 0xA2;
+        std::fs::write(dir.join("t.bin"), &bin).unwrap();
+        let cue = "FILE \"t.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    PREGAP 00:02:00\n    INDEX 01 00:13:25\n  TRACK 03 AUDIO\n    INDEX 00 00:17:25\n    INDEX 01 00:19:25\n";
+        std::fs::write(dir.join("t.cue"), cue).unwrap();
+        let mut d = Disc::open(&dir.join("t.cue")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(d.track_for_fad(150 + 900).unwrap().number, 1);
+        assert_eq!(d.track_for_fad(150 + data).unwrap().number, 2, "generated pregap belongs to track 2");
+        assert_eq!(d.tracks[1].start_fad, 150 + data + 150);
+        assert_eq!(d.track_for_fad(d.tracks[2].start_fad - 1).unwrap().number, 3);
+
+        let mut s = [0u8; RAW_SECTOR];
+        assert!(d.read_raw(150 + 900, &mut s));
+        assert_eq!(s[15], 1);
+        assert!(d.read_raw(150 + data, &mut s));
+        assert!(s.iter().all(|&b| b == 0), "generated pregap reads as silence");
+        assert!(d.read_raw(d.tracks[1].start_fad, &mut s));
+        assert_eq!(s[0], 0xA2);
     }
 }

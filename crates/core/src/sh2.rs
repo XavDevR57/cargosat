@@ -71,6 +71,10 @@ pub struct Sh2 {
     sleeping: bool,
     pub nmi_pending: bool,
     nmi_line: bool,
+    /// Print non-interrupt exceptions to stderr (debugging).
+    pub trace: bool,
+    /// Print every CPU write to this longword address, 0 = off (debugging).
+    pub watch: u32,
 
     // Cache data array used as RAM (0xC0000000).
     cache_ram: Box<[u8; 4096]>,
@@ -134,6 +138,8 @@ impl Sh2 {
             sleeping: false,
             nmi_pending: false,
             nmi_line: true,
+            trace: false,
+            watch: 0,
             cache_ram: Box::new([0; 4096]),
             ipra: 0,
             iprb: 0,
@@ -263,6 +269,7 @@ impl Sh2 {
     }
     #[inline(always)]
     fn wr8<B: Sh2Bus>(&mut self, bus: &mut B, a: u32, v: u8) {
+        self.check_watch(a, v as u32);
         match a >> 29 {
             0 | 1 | 4 | 5 => bus.write8(a & 0x07FF_FFFF, v),
             6 => self.cache_ram[(a & 0xFFF) as usize] = v,
@@ -272,6 +279,7 @@ impl Sh2 {
     }
     #[inline(always)]
     fn wr16<B: Sh2Bus>(&mut self, bus: &mut B, a: u32, v: u16) {
+        self.check_watch(a, v as u32);
         match a >> 29 {
             0 | 1 | 4 | 5 => bus.write16(a & 0x07FF_FFFE, v),
             6 => {
@@ -284,6 +292,7 @@ impl Sh2 {
     }
     #[inline(always)]
     fn wr32<B: Sh2Bus>(&mut self, bus: &mut B, a: u32, v: u32) {
+        self.check_watch(a, v);
         match a >> 29 {
             0 | 1 | 4 | 5 => bus.write32(a & 0x07FF_FFFC, v),
             6 => {
@@ -462,7 +471,17 @@ impl Sh2 {
         true
     }
 
+    #[inline(always)]
+    fn check_watch(&self, a: u32, v: u32) {
+        if self.watch != 0 && (a & 0x07FF_FFFC) == (self.watch & 0x07FF_FFFC) {
+            eprintln!("SH2{} write {a:08X} = {v:X} at pc={:08X} pr={:08X} sr={:03X}", if self.master { 'M' } else { 'S' }, self.pc, self.pr, self.sr);
+        }
+    }
+
     fn enter_exception<B: Sh2Bus>(&mut self, bus: &mut B, vector: u32, level: Option<u8>) {
+        if self.trace && level.is_none() {
+            eprintln!("SH2{} exception vector {vector} at pc={:08X} pr={:08X}", if self.master { 'M' } else { 'S' }, self.pc, self.pr);
+        }
         self.sleeping = false;
         let sp = self.r[15].wrapping_sub(4);
         self.wr32(bus, sp, self.sr);

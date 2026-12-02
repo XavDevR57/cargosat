@@ -364,10 +364,20 @@ impl Vdp2 {
         self.fb_height = if self.double_density() { lines * 2 } else { lines };
         let bkta = ((self.reg(0xAC) as u32 & 7) << 16) | self.reg(0xAE) as u32;
         self.back_addr = bkta << 1;
+        // The odd field of a double-density frame starts one line further down.
+        let odd_dd = self.double_density() && self.odd;
+        if odd_dd && self.reg(0xAC) & 0x8000 != 0 {
+            self.back_addr += 2;
+        }
+        let scrctl = self.reg(0x9A);
         for n in 0..2 {
             self.cur_lsa[n] = ((((self.reg(0xA0 + n as u32 * 4) as u32) & 7) << 16) | (self.reg(0xA2 + n as u32 * 4) as u32 & 0xFFFE)) << 1;
-            self.nbg_y_accum[n] = 0;
-            self.nbg23_y[n] = self.reg(0x92 + n as u32 * 4) as u32 & 0x7FF;
+            self.nbg_y_accum[n] = if odd_dd { self.zoom_y(n) } else { 0 };
+            let sc = (scrctl >> (n * 8)) as u32;
+            if odd_dd && (sc >> 4) & 3 == 0 {
+                self.cur_lsa[n] += line_scroll_entry_bytes(sc);
+            }
+            self.nbg23_y[n] = (self.reg(0x92 + n as u32 * 4) as u32 & 0x7FF) + odd_dd as u32;
         }
         for r in self.rot.iter_mut() {
             *r = RotParam::default();
@@ -391,7 +401,7 @@ impl Vdp2 {
         }
 
         let logical_y = if dd { y * 2 + self.odd as u32 } else { y };
-        self.update_line_scroll(logical_y);
+        self.update_line_scroll(y << dd as u32, dd);
         self.compute_windows(y, w);
 
         let bgon = self.reg(0x20);
@@ -418,12 +428,14 @@ impl Vdp2 {
                 }
             }
         }
+        // A double-density field only shows every other line.
+        let step = dd as u32;
         for n in 0..2 {
-            let inc = self.zoom_y(n);
+            let inc = self.zoom_y(n) << step;
             self.nbg_y_accum[n] = self.nbg_y_accum[n].wrapping_add(inc);
         }
         for n in 0..2 {
-            self.nbg23_y[n] = self.nbg23_y[n].wrapping_add(1);
+            self.nbg23_y[n] = self.nbg23_y[n].wrapping_add(1 << step);
         }
 
         self.compose(w, out_y, back);
@@ -431,7 +443,8 @@ impl Vdp2 {
 
     fn back_color(&mut self, y: u32) -> u32 {
         let per_line = self.reg(0xAC) & 0x8000 != 0;
-        let addr = if per_line { self.back_addr.wrapping_add(y * 2) } else { self.back_addr };
+        let line = y << self.double_density() as u32;
+        let addr = if per_line { self.back_addr.wrapping_add(line * 2) } else { self.back_addr };
         rgb555(self.vram_read16(addr))
     }
 
@@ -445,7 +458,7 @@ impl Vdp2 {
         }
     }
 
-    fn update_line_scroll(&mut self, ly: u32) {
+    fn update_line_scroll(&mut self, ly: u32, dd: bool) {
         let scrctl = self.reg(0x9A);
         for n in 0..2 {
             let base = 0x70 + n as u32 * 0x10;
@@ -470,6 +483,9 @@ impl Vdp2 {
                     let v = self.vram_read32(self.cur_lsa[n]);
                     self.cur_lsa[n] = self.cur_lsa[n].wrapping_add(4);
                     self.cur_zoom_x[n] = ((v >> 16) & 7) << 8 | ((v >> 8) & 0xFF);
+                }
+                if dd && lss == 0 {
+                    self.cur_lsa[n] = self.cur_lsa[n].wrapping_add(line_scroll_entry_bytes(sc));
                 }
             }
             if sc & 2 == 0 {
@@ -1373,6 +1389,11 @@ fn add_rgb(a: u32, b: u32) -> u32 {
 #[inline(always)]
 fn half(c: u32) -> u32 {
     (c >> 1) & 0x7F7F7F
+}
+
+/// Size of one line-scroll table entry: 4 bytes per enabled X, Y and X-zoom field.
+fn line_scroll_entry_bytes(sc: u32) -> u32 {
+    4 * ((sc >> 1 & 1) + (sc >> 2 & 1) + (sc >> 3 & 1))
 }
 
 #[inline(always)]

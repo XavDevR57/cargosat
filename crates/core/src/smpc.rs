@@ -19,7 +19,6 @@ pub mod button {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmpcAction {
-    MasterReset,
     SlaveOn,
     SlaveOff,
     SoundOn,
@@ -78,6 +77,8 @@ pub struct Smpc {
     pub sound_on: bool,
     pub cd_on: bool,
     pub hires_clock: bool,
+    /// Print commands and INTBACK events to stderr (debugging).
+    pub trace: bool,
 }
 
 impl Smpc {
@@ -108,6 +109,7 @@ impl Smpc {
             sound_on: false,
             cd_on: true,
             hires_clock: false,
+            trace: false,
         }
     }
 
@@ -145,6 +147,9 @@ impl Smpc {
             0x01..=0x0D => {
                 let i = (r >> 1) as usize;
                 self.ireg[i] = v;
+                if i == 0 && self.trace {
+                    eprintln!("SMPC IREG0={v:02X} wait_continue={} sf={}", self.intback_wait_continue, self.sf);
+                }
                 if i == 0 && self.intback_wait_continue {
                     if v & 0x40 != 0 {
                         // Break
@@ -155,6 +160,7 @@ impl Smpc {
                         self.next_cont_bit = !self.next_cont_bit;
                         self.intback_wait_continue = false;
                         self.intback_periph_pending = true;
+                        self.sf = true;
                         self.busy_cycles = 2000;
                         self.executing = Some(0x10);
                     }
@@ -176,6 +182,9 @@ impl Smpc {
     }
 
     fn start_command(&mut self, cmd: u8) {
+        if self.trace {
+            eprintln!("SMPC command {cmd:02X} ireg={:02X?} busy={:?}", self.ireg, self.executing);
+        }
         self.sf = true;
         self.intback_wait_continue = false;
         self.executing = Some(cmd);
@@ -206,7 +215,8 @@ impl Smpc {
     fn execute(&mut self, cmd: u8) {
         let mut done = true;
         match cmd {
-            0x00 => self.actions.push(SmpcAction::MasterReset),
+            // MSHON: the master SH-2 is always running; real hardware does nothing visible.
+            0x00 => {}
             0x02 => {
                 self.slave_on = true;
                 self.actions.push(SmpcAction::SlaveOn);
@@ -292,7 +302,9 @@ impl Smpc {
                 self.sr &= !0x20;
             }
             self.irq = true;
-            !want_periph
+            // SF drops after the status report even when peripheral data follows: the game
+            // requests it with IREG0 "continue", or it is cancelled at VBlank-IN.
+            true
         } else if want_periph {
             self.write_peripheral_data();
             self.irq = true;
@@ -347,6 +359,18 @@ impl Smpc {
         };
         let inputs = 0x70 | low;
         ((out & ddr) | (inputs & !ddr)) & 0x7F
+    }
+
+    /// VBlank-IN cancels an INTBACK still waiting for its continue request.
+    pub fn vblank_in(&mut self) {
+        if self.intback_wait_continue {
+            if self.trace {
+                eprintln!("SMPC INTBACK cancelled at VBlank-IN");
+            }
+            self.intback_wait_continue = false;
+            self.sr &= !0x20;
+            self.sf = false;
+        }
     }
 
     pub fn take_irq(&mut self) -> bool {

@@ -12,6 +12,24 @@ use crate::vdp2::Vdp2;
 
 pub const BIOS_SIZE: usize = 0x80000;
 pub const BACKUP_SIZE: usize = 0x8000;
+const BACKUP_HEADER: &[u8; 16] = b"BackUpRam Format";
+const BACKUP_BLOCK: usize = 0x40;
+
+/// Empty, formatted internal backup RAM: the first block repeats the header.
+pub fn formatted_backup() -> Box<[u8]> {
+    let mut m = vec![0u8; BACKUP_SIZE];
+    for (i, b) in m[..BACKUP_BLOCK].iter_mut().enumerate() {
+        *b = BACKUP_HEADER[i & 0xF];
+    }
+    m.into_boxed_slice()
+}
+
+/// True when `m` starts with a valid header block followed by an empty block.
+pub fn backup_is_formatted(m: &[u8]) -> bool {
+    m.len() >= BACKUP_BLOCK * 2
+        && m[..BACKUP_BLOCK].iter().enumerate().all(|(i, &b)| b == BACKUP_HEADER[i & 0xF])
+        && m[BACKUP_BLOCK..BACKUP_BLOCK * 2].iter().all(|&b| b == 0)
+}
 
 pub struct Bus {
     pub bios: Box<[u8]>,
@@ -26,7 +44,8 @@ pub struct Bus {
     pub cdb: CdBlock,
     pub scsp: Scsp,
     pub cart: Cart,
-    /// Written MINIT/SINIT: FRT input capture to raise on master/slave.
+    /// Written SINIT (0x0100_0000) / MINIT (0x0180_0000): FRT input capture
+    /// to raise on the slave / master respectively.
     pub minit: bool,
     pub sinit: bool,
     /// Slave SH-2 external interrupt (level, vector), cleared on acknowledge.
@@ -63,7 +82,7 @@ impl Bus {
             bios: b.into_boxed_slice(),
             wram_low: vec![0; 0x100000].into_boxed_slice(),
             wram_high: vec![0; 0x100000].into_boxed_slice(),
-            backup: vec![0; BACKUP_SIZE].into_boxed_slice(),
+            backup: formatted_backup(),
             backup_dirty: false,
             scu: Scu::new(),
             smpc: Smpc::new(region),
@@ -164,8 +183,8 @@ impl Bus {
                 }
             }
             0x02 => wr16(&mut self.wram_low, (a & 0xFFFFE) as usize, v),
-            0x10..=0x17 => self.minit = true,
-            0x18..=0x1F => self.sinit = true,
+            0x10..=0x17 => self.sinit = true,
+            0x18..=0x1F => self.minit = true,
             0x20..=0x4F => {
                 self.wait += 8;
                 self.cart.write16(a, v);
@@ -262,8 +281,8 @@ impl Bus {
                 }
             }
             0x02 => self.wram_low[(a & 0xFFFFF) as usize] = v,
-            0x10..=0x17 => self.minit = true,
-            0x18..=0x1F => self.sinit = true,
+            // Byte writes to SINIT/MINIT do not trigger the input capture.
+            0x10..=0x1F => {}
             0x20..=0x4F => self.cart.write8(a, v),
             0x5A => self.scsp.core.ram[(a & 0x7FFFF) as usize] = v,
             0x5B => self.scsp.core.reg_write8(a & 0xFFF, v),

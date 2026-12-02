@@ -159,6 +159,20 @@ impl Vdp1 {
         self.tvmr & 1 != 0
     }
 
+    /// Register summary for debugging tools.
+    pub fn debug_regs(&self) -> String {
+        let nz = |f: &Vec<u16>| f.iter().filter(|&&w| w != 0).count();
+        format!(
+            "TVMR={:X} FBCR={:X} PTMR={:X} EDSR={:X} fb_nonzero(draw={}, display={})",
+            self.tvmr,
+            self.fbcr,
+            self.ptmr,
+            self.edsr,
+            nz(&self.fb[self.draw_which]),
+            nz(&self.fb[1 - self.draw_which])
+        )
+    }
+
     // ------------------------------------------------------------------
     // Bus
     // ------------------------------------------------------------------
@@ -243,8 +257,8 @@ impl Vdp1 {
 
     /// Called at the first HBlank after VBlank-OUT.
     pub fn frame_start(&mut self) {
-        let fcm = self.fbcr & 1 != 0;
-        let fct = self.fbcr & 2 != 0;
+        let fct = self.fbcr & 1 != 0;
+        let fcm = self.fbcr & 2 != 0;
         if !fcm || (self.manual_pending && fct) {
             self.draw_which ^= 1;
             self.edsr >>= 1;

@@ -1,0 +1,174 @@
+//! Headless boot runner for debugging: boots a disc, prints CPU/CD activity and
+//! saves screenshots as PNG.
+//!
+//! `cargo run --release -p cargosat-core --example headless -- <bios> <disc.cue> [frames] [out_dir]
+//!  [--trace] [--trace-cd] [--trace-smpc] [--watch=HEXADDR]`
+
+use std::path::{Path, PathBuf};
+
+use cargosat_core::{region_for_areas, Region, Saturn};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flags: Vec<&String> = args.iter().filter(|a| a.starts_with("--")).collect();
+    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    if pos.len() < 2 {
+        eprintln!("usage: headless <bios> <disc> [frames] [out_dir] [--trace-cd]");
+        std::process::exit(2);
+    }
+    let bios = std::fs::read(pos[0]).expect("bios");
+    let frames: u64 = pos.get(2).and_then(|s| s.parse().ok()).unwrap_or(1200);
+    let out = PathBuf::from(pos.get(3).map(|s| s.as_str()).unwrap_or("headless-out"));
+    std::fs::create_dir_all(&out).unwrap();
+
+    let mut s = Saturn::new(bios, Region::Europe);
+    let info = s.load_disc(Path::new(pos[1])).expect("disc");
+    let region = region_for_areas(&info.areas, Region::Europe);
+    s.set_region(region);
+    s.reset();
+    println!("disc: {} [{}] areas={} -> {:?}", info.title, info.product, info.areas, region);
+    s.bus.cdb.trace = flags.iter().any(|f| *f == "--trace-cd");
+    let trace = flags.iter().any(|f| *f == "--trace");
+    s.trace = trace;
+    s.bus.smpc.trace = flags.iter().any(|f| *f == "--trace-smpc");
+    let watch = flags
+        .iter()
+        .find_map(|f| f.strip_prefix("--watch="))
+        .and_then(|h| u32::from_str_radix(h, 16).ok())
+        .unwrap_or(0);
+    let trace_cd_from: u64 = flags.iter().find_map(|f| f.strip_prefix("--trace-cd-from=")).and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
+    let every: u64 = flags.iter().find_map(|f| f.strip_prefix("--every=")).and_then(|v| v.parse().ok()).unwrap_or(300);
+
+    let mut audio = Vec::new();
+    for f in 1..=frames {
+        // The SH-2s are recreated on reset, so re-arm their trace flag every frame.
+        s.msh2.trace = trace;
+        s.ssh2.trace = trace;
+        s.msh2.watch = watch;
+        s.ssh2.watch = watch;
+        if f == trace_cd_from {
+            s.bus.cdb.trace = true;
+        }
+        s.run_frame();
+        audio.clear();
+        s.drain_audio(&mut audio);
+        if f % 60 == 0 {
+            println!(
+                "frame {f:5}: msh2 pc={:08X} pr={:08X} sr={:03X}  ssh2 pc={:08X}",
+                s.msh2.pc, s.msh2.pr, s.msh2.sr, s.ssh2.pc
+            );
+        }
+        if f % every == 0 || f == frames {
+            let (fb, w, h, stride) = s.framebuffer();
+            let path = out.join(format!("frame_{f:05}.png"));
+            write_png(&path, fb, w, h, stride);
+            let lit = (0..h).map(|y| fb[y * stride..y * stride + w].iter().filter(|&&p| p != 0).count()).sum::<usize>();
+            println!("  shot {f}: {w}x{h}, {lit} non-black pixels, TVMD={:04X} | VDP1 {}", s.bus.vdp2.regs[0], s.bus.vdp1.debug_regs());
+        }
+    }
+    let r = &s.bus.vdp2.regs;
+    println!(
+        "VDP2 TVMD={:04X} BGON={:04X} SPCTL={:04X} PRISA={:04X} PRINA={:04X} PRINB={:04X} PRIR={:04X} | VDP1 {}",
+        r[0], r[0x20 / 2], r[0xE0 / 2], r[0xF0 / 2], r[0xF8 / 2], r[0xFA / 2], r[0xFC / 2], s.bus.vdp1.debug_regs()
+    );
+    if flags.iter().any(|f| *f == "--ramdump") {
+        std::fs::write(out.join("wram_high.bin"), &s.bus.wram_high[..]).unwrap();
+        std::fs::write(out.join("wram_low.bin"), &s.bus.wram_low[..]).unwrap();
+    }
+    let scu = &s.bus.scu;
+    println!("SCU imask={:08X} pending={:08X} ilevel={} ivec={:02X}", scu.imask, scu.pending, scu.ilevel, scu.ivec);
+    for a in flags.iter().filter_map(|f| f.strip_prefix("--dump=")).filter_map(|h| u32::from_str_radix(h, 16).ok()) {
+        println!("dump {a:08X}:");
+        dump(&s, a & !1, 0x40);
+    }
+    print!("VDP2 regs C0-FF:");
+    for i in (0xC0..0x100).step_by(2) {
+        print!("{}{:04X}", if i % 16 == 0 { "\n  " } else { " " }, r[i / 2]);
+    }
+    println!();
+    for (name, cpu) in [("master", &s.msh2), ("slave", &s.ssh2)] {
+        println!("{name}: pc={:08X} pr={:08X} sr={:08X} gbr={:08X} vbr={:08X}", cpu.pc, cpu.pr, cpu.sr, cpu.gbr, cpu.vbr);
+        for (i, r) in cpu.r.iter().enumerate() {
+            print!("r{i}={r:08X}{}", if i % 8 == 7 { "\n" } else { " " });
+        }
+        dump(&s, cpu.pc.wrapping_sub(0x40) & !1, 0x80);
+    }
+}
+
+fn wram_word(s: &Saturn, a: u32) -> Option<u16> {
+    let a = a & 0x07FF_FFFF;
+    let (mem, off) = match a {
+        0x0600_0000..=0x07FF_FFFF => (&s.bus.wram_high, (a & 0xF_FFFF) as usize),
+        0x0020_0000..=0x002F_FFFF => (&s.bus.wram_low, (a & 0xF_FFFF) as usize),
+        _ => return None,
+    };
+    Some(u16::from_be_bytes([mem[off], mem[off + 1]]))
+}
+
+/// Print `len` bytes of work RAM starting at `start` as 16-bit words.
+fn dump(s: &Saturn, start: u32, len: u32) {
+    for row in (0..len).step_by(16) {
+        print!("  {:08X}:", start + row);
+        for w in (0..16).step_by(2) {
+            match wram_word(s, start + row + w) {
+                Some(v) => print!(" {v:04X}"),
+                None => print!(" ----"),
+            }
+        }
+        println!();
+    }
+}
+
+fn crc32(data: &[u8], mut c: u32) -> u32 {
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    c
+}
+
+/// Minimal PNG writer (stored deflate blocks, no compression).
+fn write_png(path: &Path, fb: &[u32], w: usize, h: usize, stride: usize) {
+    let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+    for y in 0..h {
+        raw.push(0);
+        for x in 0..w {
+            let p = fb[y * stride + x];
+            raw.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+        }
+    }
+    let mut z = vec![0x78, 0x01];
+    let chunks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (i, c) in chunks.iter().enumerate() {
+        z.push((i + 1 == chunks.len()) as u8);
+        let n = c.len() as u16;
+        z.extend_from_slice(&n.to_le_bytes());
+        z.extend_from_slice(&(!n).to_le_bytes());
+        z.extend_from_slice(c);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |ty: &[u8], data: &[u8]| {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = ty.to_vec();
+        body.extend_from_slice(data);
+        png.extend_from_slice(&body);
+        png.extend_from_slice(&(!crc32(&body, 0xFFFF_FFFF)).to_be_bytes());
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    std::fs::write(path, png).unwrap();
+}

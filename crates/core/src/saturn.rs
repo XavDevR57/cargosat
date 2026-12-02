@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::bus::{Bus, BACKUP_SIZE};
+use crate::bus::{backup_is_formatted, formatted_backup, Bus, BACKUP_SIZE};
 use crate::cart::{Cart, CartKind};
 use crate::disc::{Disc, DiscError, RAW_SECTOR};
 use crate::scu;
@@ -28,6 +28,8 @@ pub struct Saturn {
     frame: u64,
     /// When set, `run_frame` emulates without drawing (frame skipping).
     pub skip_render: bool,
+    /// Print SMPC actions and SH-2 exceptions to stderr (debugging).
+    pub trace: bool,
     scratch_line: Vec<u16>,
 }
 
@@ -54,6 +56,7 @@ impl Saturn {
             audio_acc: 0,
             frame: 0,
             skip_render: false,
+            trace: false,
             scratch_line: vec![0; 512],
         };
         s.reset();
@@ -131,9 +134,14 @@ impl Saturn {
         &self.bus.backup
     }
 
+    /// Load a saved backup RAM image; an unformatted image is replaced by an empty formatted one.
     pub fn load_backup_ram(&mut self, data: &[u8]) {
-        let n = data.len().min(BACKUP_SIZE);
-        self.bus.backup[..n].copy_from_slice(&data[..n]);
+        if backup_is_formatted(data) {
+            let n = data.len().min(BACKUP_SIZE);
+            self.bus.backup[..n].copy_from_slice(&data[..n]);
+        } else {
+            self.bus.backup = formatted_backup();
+        }
         self.bus.backup_dirty = false;
     }
 
@@ -225,6 +233,7 @@ impl Saturn {
             if line + 1 == vres {
                 // VBlank-IN
                 self.bus.vdp2.vblank = true;
+                self.bus.smpc.vblank_in();
                 self.bus.scu.vblank_in();
                 self.bus.vdp1.vblank_in();
                 self.bus.service_scu_dma();
@@ -241,12 +250,8 @@ impl Saturn {
             b.vdp1.display_line(line, &mut self.scratch_line);
             return;
         }
-        if b.vdp2.double_density() {
-            let odd = b.vdp2.odd as u32;
-            b.vdp2.render_line(line * 2 + (1 - odd), &mut b.vdp1);
-        } else {
-            b.vdp2.render_line(line, &mut b.vdp1);
-        }
+        // In double-density interlace, `render_line` itself places the field line.
+        b.vdp2.render_line(line, &mut b.vdp1);
     }
 
     fn run_cycles(&mut self, cycles: i64) {
@@ -317,10 +322,10 @@ impl Saturn {
     }
 
     fn smpc_action(&mut self, a: SmpcAction) {
+        if self.trace {
+            eprintln!("SMPC {a:?} (msh2 pc={:08X} pr={:08X})", self.msh2.pc, self.msh2.pr);
+        }
         match a {
-            SmpcAction::MasterReset => {
-                self.reset();
-            }
             SmpcAction::SlaveOn => {
                 self.ssh2 = Sh2::new(false);
                 self.ssh2.reset(&mut self.bus);
