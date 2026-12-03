@@ -216,6 +216,7 @@ impl Saturn {
 
             // HBlank-IN
             self.bus.vdp2.hblank = true;
+            self.bus.vdp1.hblank_in();
             if line < vres {
                 self.render_line(line);
             }

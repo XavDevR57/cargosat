@@ -31,16 +31,37 @@ fn main() {
     let trace = flags.iter().any(|f| *f == "--trace");
     s.trace = trace;
     s.bus.smpc.trace = flags.iter().any(|f| *f == "--trace-smpc");
+    s.bus.vdp2.deinterlace = match flags.iter().find_map(|f| f.strip_prefix("--deinterlace=")) {
+        Some("weave") => cargosat_core::Deinterlace::Weave,
+        Some("bob") => cargosat_core::Deinterlace::Bob,
+        Some("blend") => cargosat_core::Deinterlace::Blend,
+        _ => cargosat_core::Deinterlace::Adaptive,
+    };
     let watch = flags
         .iter()
         .find_map(|f| f.strip_prefix("--watch="))
         .and_then(|h| u32::from_str_radix(h, 16).ok())
         .unwrap_or(0);
     let trace_cd_from: u64 = flags.iter().find_map(|f| f.strip_prefix("--trace-cd-from=")).and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
+    let shots_from: u64 = flags.iter().find_map(|f| f.strip_prefix("--from=")).and_then(|v| v.parse().ok()).unwrap_or(0);
     let every: u64 = flags.iter().find_map(|f| f.strip_prefix("--every=")).and_then(|v| v.parse().ok()).unwrap_or(300);
+
+    // --press=start@1200-1210: hold buttons on pad 1 during a frame range.
+    let presses: Vec<(u16, u64, u64)> = flags
+        .iter()
+        .filter_map(|f| f.strip_prefix("--press="))
+        .filter_map(|p| {
+            let (names, range) = p.split_once('@')?;
+            let (a, b) = range.split_once('-').unwrap_or((range, range));
+            let mask = names.split('+').map(button_mask).fold(0, |m, b| m | b);
+            Some((mask, a.parse().ok()?, b.parse().ok()?))
+        })
+        .collect();
 
     let mut audio = Vec::new();
     for f in 1..=frames {
+        let pad = presses.iter().filter(|p| (p.1..=p.2).contains(&f)).fold(0, |m, p| m | p.0);
+        s.set_pad(0, pad);
         // The SH-2s are recreated on reset, so re-arm their trace flag every frame.
         s.msh2.trace = trace;
         s.ssh2.trace = trace;
@@ -58,7 +79,7 @@ fn main() {
                 s.msh2.pc, s.msh2.pr, s.msh2.sr, s.ssh2.pc
             );
         }
-        if f % every == 0 || f == frames {
+        if (f >= shots_from && f % every == 0) || f == frames {
             let (fb, w, h, stride) = s.framebuffer();
             let path = out.join(format!("frame_{f:05}.png"));
             write_png(&path, fb, w, h, stride);
@@ -71,6 +92,26 @@ fn main() {
         "VDP2 TVMD={:04X} BGON={:04X} SPCTL={:04X} PRISA={:04X} PRINA={:04X} PRINB={:04X} PRIR={:04X} | VDP1 {}",
         r[0], r[0x20 / 2], r[0xE0 / 2], r[0xF0 / 2], r[0xF8 / 2], r[0xFA / 2], r[0xFC / 2], s.bus.vdp1.debug_regs()
     );
+    if flags.iter().any(|f| *f == "--vdp1") {
+        // Displayed VDP1 framebuffer: RGB dots as is, palette dots as grey levels.
+        let fb = s.bus.vdp1.display_fb();
+        let px: Vec<u32> = fb
+            .iter()
+            .map(|&v| {
+                if v & 0x8000 != 0 && v & 0x7FFF != 0 {
+                    let (r, g, b) = ((v & 0x1F) as u32, ((v >> 5) & 0x1F) as u32, ((v >> 10) & 0x1F) as u32);
+                    (r << 19) | (g << 11) | (b << 3)
+                } else if v != 0 {
+                    let l = 0x40 + ((v as u32 * 37) & 0xBF);
+                    (l << 16) | (l << 8) | l | if v & 0x8000 != 0 { 0xFF0000 } else { 0 }
+                } else {
+                    0
+                }
+            })
+            .collect();
+        write_png(&out.join("vdp1.png"), &px, 512, 256, 512);
+        std::fs::write(out.join("vdp1_cmds.txt"), s.bus.vdp1.debug_cmds()).unwrap();
+    }
     if flags.iter().any(|f| *f == "--ramdump") {
         std::fs::write(out.join("wram_high.bin"), &s.bus.wram_high[..]).unwrap();
         std::fs::write(out.join("wram_low.bin"), &s.bus.wram_low[..]).unwrap();
@@ -81,8 +122,8 @@ fn main() {
         println!("dump {a:08X}:");
         dump(&s, a & !1, 0x40);
     }
-    print!("VDP2 regs C0-FF:");
-    for i in (0xC0..0x100).step_by(2) {
+    print!("VDP2 regs 00-11F:");
+    for i in (0x00..0x120).step_by(2) {
         print!("{}{:04X}", if i % 16 == 0 { "\n  " } else { " " }, r[i / 2]);
     }
     println!();
@@ -92,6 +133,26 @@ fn main() {
             print!("r{i}={r:08X}{}", if i % 8 == 7 { "\n" } else { " " });
         }
         dump(&s, cpu.pc.wrapping_sub(0x40) & !1, 0x80);
+    }
+}
+
+fn button_mask(name: &str) -> u16 {
+    use cargosat_core::button::*;
+    match name.to_ascii_lowercase().as_str() {
+        "up" => UP,
+        "down" => DOWN,
+        "left" => LEFT,
+        "right" => RIGHT,
+        "start" => START,
+        "a" => A,
+        "b" => B,
+        "c" => C,
+        "x" => X,
+        "y" => Y,
+        "z" => Z,
+        "l" => L,
+        "r" => R,
+        _ => 0,
     }
 }
 

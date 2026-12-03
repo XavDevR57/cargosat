@@ -108,6 +108,28 @@ pub struct Vdp2 {
     nbg23_y: [u32; 2],
     back_addr: u32,
     sprite_line: Box<[u16; MAX_W]>,
+
+    /// How double-density interlaced fields are combined in `framebuffer`.
+    pub deinterlace: Deinterlace,
+    /// Lines of both fields as rendered, before deinterlacing.
+    field_lines: Vec<u32>,
+    /// Pixels that changed since the previous field of the same parity
+    /// (`Deinterlace::Adaptive`).
+    motion: Vec<bool>,
+}
+
+/// Presentation of double-density interlaced modes (448/480/512 lines).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Deinterlace {
+    /// Full detail where the picture is still, interpolation where it moves.
+    #[default]
+    Adaptive,
+    /// Average of the two fields: no combing, stable but softer image.
+    Blend,
+    /// Each field fills both lines: no combing, half the vertical detail.
+    Bob,
+    /// Interleave both fields, as a CRT shows them: moving objects get combed.
+    Weave,
 }
 
 #[inline(always)]
@@ -164,6 +186,9 @@ impl Vdp2 {
             nbg23_y: [0; 2],
             back_addr: 0,
             sprite_line: Box::new([0; MAX_W]),
+            deinterlace: Deinterlace::default(),
+            field_lines: vec![0; MAX_W * MAX_H],
+            motion: vec![false; MAX_W * MAX_H],
         }
     }
 
@@ -171,9 +196,15 @@ impl Vdp2 {
         self.regs = [0; 0x100];
         self.pal = pal;
         self.line = 0;
-        self.odd = false;
+        self.odd = true;
         self.vblank = false;
         self.hblank = false;
+    }
+
+    /// Interlace field being displayed: TVSTAT.ODD=1 shows the even lines.
+    #[inline(always)]
+    fn field(&self) -> u32 {
+        !self.odd as u32
     }
 
     #[inline(always)]
@@ -335,7 +366,7 @@ impl Vdp2 {
             0x08 => self.hcnt,
             0x0A => {
                 if self.double_density() {
-                    ((self.line << 1) | self.odd as u32) as u16
+                    ((self.line << 1) | self.field()) as u16
                 } else {
                     self.line as u16
                 }
@@ -365,7 +396,7 @@ impl Vdp2 {
         let bkta = ((self.reg(0xAC) as u32 & 7) << 16) | self.reg(0xAE) as u32;
         self.back_addr = bkta << 1;
         // The odd field of a double-density frame starts one line further down.
-        let odd_dd = self.double_density() && self.odd;
+        let odd_dd = self.double_density() && self.field() == 1;
         if odd_dd && self.reg(0xAC) & 0x8000 != 0 {
             self.back_addr += 2;
         }
@@ -386,9 +417,71 @@ impl Vdp2 {
 
     /// Render visible line `y` (0-based) into the framebuffer.
     pub fn render_line(&mut self, y: u32, vdp1: &mut Vdp1) {
+        self.render_line_inner(y, vdp1);
+        if self.double_density() && self.deinterlace != Deinterlace::Weave {
+            self.deinterlace_line(y);
+        }
+    }
+
+    /// Combine the line just drawn for this field with the other field's line.
+    fn deinterlace_line(&mut self, y: u32) {
+        let w = self.fb_width.min(MAX_W);
+        let cur = (y * 2 + self.field()) as usize;
+        let other = cur ^ 1;
+        if other >= MAX_H {
+            return;
+        }
+        let (c, o) = (cur * MAX_W, other * MAX_W);
+        match self.deinterlace {
+            Deinterlace::Weave => {}
+            Deinterlace::Adaptive => {
+                for x in 0..w {
+                    let new = self.framebuffer[c + x];
+                    self.motion[c + x] = new != self.field_lines[c + x];
+                    self.field_lines[c + x] = new;
+                }
+                // Fill the other field's line above this one, and the one below
+                // for the last line of the field.
+                if cur >= 1 {
+                    self.fill_other_line(cur - 1, cur, (y > 0).then(|| cur - 2), w);
+                }
+                if y + 1 >= self.vres() && cur + 1 < MAX_H {
+                    self.fill_other_line(cur + 1, cur, None, w);
+                }
+            }
+            Deinterlace::Bob => self.framebuffer.copy_within(c..c + w, o),
+            Deinterlace::Blend => {
+                self.field_lines[c..c + w].copy_from_slice(&self.framebuffer[c..c + w]);
+                for x in 0..w {
+                    let m = avg_rgb(self.field_lines[c + x], self.field_lines[o + x]);
+                    self.framebuffer[c + x] = m;
+                    self.framebuffer[o + x] = m;
+                }
+            }
+        }
+    }
+
+    /// Line `row` of the previous field, between lines `near` and `far` of the
+    /// current one: kept where nothing moves, interpolated where it does.
+    fn fill_other_line(&mut self, row: usize, near: usize, far: Option<usize>, w: usize) {
+        let (r, n) = (row * MAX_W, near * MAX_W);
+        let f = far.map(|f| f * MAX_W);
+        for x in 0..w {
+            let moved = self.motion[r + x] || self.motion[n + x] || f.map(|f| self.motion[f + x]).unwrap_or(false);
+            self.framebuffer[r + x] = if !moved {
+                self.field_lines[r + x]
+            } else if let Some(f) = f {
+                avg_rgb(self.field_lines[n + x], self.field_lines[f + x])
+            } else {
+                self.field_lines[n + x]
+            };
+        }
+    }
+
+    fn render_line_inner(&mut self, y: u32, vdp1: &mut Vdp1) {
         let w = self.fb_width.min(MAX_W);
         let dd = self.double_density();
-        let out_y = if dd { (y * 2 + self.odd as u32) as usize } else { y as usize };
+        let out_y = if dd { (y * 2 + self.field()) as usize } else { y as usize };
         if out_y >= MAX_H {
             return;
         }
@@ -400,7 +493,7 @@ impl Vdp2 {
             return;
         }
 
-        let logical_y = if dd { y * 2 + self.odd as u32 } else { y };
+        let logical_y = if dd { y * 2 + self.field() } else { y };
         self.update_line_scroll(y << dd as u32, dd);
         self.compute_windows(y, w);
 
@@ -526,7 +619,7 @@ impl Vdp2 {
             let lwu = self.reg(lw);
             if lwu & 0x8000 != 0 {
                 let addr = ((((lwu as u32) & 7) << 16) | (self.reg(lw + 2) as u32 & 0xFFFE)) << 1;
-                let ly = if dd { y * 2 + self.odd as u32 } else { y };
+                let ly = if dd { y * 2 + self.field() } else { y };
                 let e = self.vram_read32(addr.wrapping_add(ly * 4));
                 sx = (e >> 16) & 0x3FF;
                 ex = e & 0x3FF;
@@ -535,7 +628,7 @@ impl Vdp2 {
                 sx >>= 1;
                 ex >>= 1;
             }
-            let yy = if dd { y * 2 + self.odd as u32 } else { y };
+            let yy = if dd { y * 2 + self.field() } else { y };
             let (sy, ey) = if dd { (sy, ey) } else { (sy & 0x1FF, ey & 0x1FF) };
             let yin = yy >= sy && yy <= ey;
             let row = &mut self.win[n];
@@ -603,6 +696,8 @@ impl Vdp2 {
         let spr_prio = |i: u32| -> u8 { ((prio_regs[(i >> 1) as usize] >> ((i & 1) * 8)) & 7) as u8 };
         let spr_ratio = |i: u32| -> u8 { ((ratio_regs[(i >> 1) as usize] >> ((i & 1) * 8)) & 0x1F) as u8 };
         let cc_layer = self.reg(0xEC) & 0x40 != 0;
+        // SDCTL.TPSDSL: an MSB-only dot is a shadow instead of transparent.
+        let msb_shadow = self.reg(0xE2) & 0x100 != 0;
 
         let hires = (w >= 640) as usize;
         let mut layer = std::mem::replace(&mut self.layers[L_SPR], LayerLine::new());
@@ -661,6 +756,8 @@ impl Vdp2 {
                 } else if sd {
                     if s & 0x7FFF != 0 {
                         flags |= F_SELF_SHADOW;
+                    } else if msb_shadow {
+                        flags |= F_SHADOW;
                     } else {
                         t = true;
                     }
@@ -1349,23 +1446,23 @@ impl Vdp2 {
                     blend(c, c2, r)
                 };
             }
-            if top.1 == L_SPR && tflags & F_SELF_SHADOW != 0 {
-                c = half(c);
-            }
-            // Normal shadow from the sprite layer.
+            let mut shade = top.1 == L_SPR && tflags & F_SELF_SHADOW != 0;
+            // Shadow sprites darken the topmost layer below them, if enabled in SDCTL.
             if active[L_SPR] && top.1 != L_SPR {
                 let sl = &self.layers[L_SPR];
                 if sl.flags[x] & F_SHADOW != 0 && sl.prio[x] >= top.0 {
                     let bit = if top.1 == 6 { 5 } else { Self::layer_bit(top.1) };
-                    if sdctl & (1 << bit) != 0 {
-                        c = half(c);
-                    }
+                    shade |= sdctl & (1 << bit) != 0;
                 }
             }
             let ob = layer_offbit(top.1);
             if clofen & (1 << ob) != 0 {
                 let o = if clofsl & (1 << ob) != 0 { off_b } else { off_a };
                 c = offset_rgb(c, o);
+            }
+            // The shadow is applied after the color offset.
+            if shade {
+                c = half(c);
             }
             *px = c;
         }
@@ -1384,6 +1481,11 @@ fn blend(top: u32, second: u32, ratio: u8) -> u32 {
 fn add_rgb(a: u32, b: u32) -> u32 {
     let ch = |s: u32| -> u32 { ((((a >> s) & 0xFF) + ((b >> s) & 0xFF)).min(255)) << s };
     ch(16) | ch(8) | ch(0)
+}
+
+#[inline(always)]
+fn avg_rgb(a: u32, b: u32) -> u32 {
+    (a & b) + (((a ^ b) & 0xFEFEFE) >> 1)
 }
 
 #[inline(always)]

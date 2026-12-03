@@ -73,6 +73,8 @@ pub struct Vdp1 {
 
     manual_pending: bool,
     vb_erase_pending: bool,
+    vb_check_pending: bool,
+    vb_erase_active: bool,
     erase: EraseParams,
     erase_y: u32,
 
@@ -132,6 +134,8 @@ impl Vdp1 {
             copr: 0,
             manual_pending: false,
             vb_erase_pending: false,
+            vb_check_pending: false,
+            vb_erase_active: false,
             erase: EraseParams::default(),
             erase_y: u32::MAX,
             sys_clip: (0, 0),
@@ -150,6 +154,8 @@ impl Vdp1 {
         self.edsr = 0;
         self.manual_pending = false;
         self.vb_erase_pending = false;
+        self.vb_check_pending = false;
+        self.vb_erase_active = false;
         self.erase_y = u32::MAX;
         self.draw_end_countdown = -1;
         self.draw_end_irq = false;
@@ -160,6 +166,41 @@ impl Vdp1 {
     }
 
     /// Register summary for debugging tools.
+    /// Displayed framebuffer (512x256 words), for debugging tools.
+    pub fn display_fb(&self) -> &[u16] {
+        &self.fb[1 - self.draw_which]
+    }
+
+    /// One line per command of the current list, for debugging tools.
+    pub fn debug_cmds(&self) -> String {
+        let mut s = String::new();
+        let mut addr = 0u32;
+        let mut ret: Option<u32> = None;
+        for _ in 0..MAX_COMMANDS {
+            let w: Vec<u16> = (0..15).map(|i| self.vram_read16(addr + i * 2)).collect();
+            s += &format!("{addr:05X}:");
+            for v in &w {
+                s += &format!(" {v:04X}");
+            }
+            s.push('\n');
+            let ctrl = w[0];
+            if ctrl & 0x8000 != 0 {
+                break;
+            }
+            let link = (w[1] as u32) << 3;
+            addr = match (ctrl >> 12) & 3 {
+                0 => addr + 0x20,
+                1 => link,
+                2 => {
+                    ret.get_or_insert(addr + 0x20);
+                    link
+                }
+                _ => ret.take().unwrap_or(addr + 0x20),
+            } & 0x7FFFF;
+        }
+        s
+    }
+
     pub fn debug_regs(&self) -> String {
         let nz = |f: &Vec<u16>| f.iter().filter(|&&w| w != 0).count();
         format!(
@@ -243,20 +284,33 @@ impl Vdp1 {
     // Timing hooks
     // ------------------------------------------------------------------
 
-    /// Called when entering VBlank.
+    /// Called when entering VBlank. TVMR.VBE is sampled at the next HBlank, so
+    /// that the VBlank-IN interrupt handler can still request the erase.
     pub fn vblank_in(&mut self) {
-        if self.tvmr & 8 != 0 || self.vb_erase_pending {
-            self.vb_erase_pending = false;
-            let e = self.erase;
-            let disp = 1 - self.draw_which;
-            for y in e.y_start..=e.y_end.min(511) {
-                self.erase_line(disp, y, &e);
+        self.vb_check_pending = true;
+    }
+
+    /// Called at every HBlank-IN.
+    pub fn hblank_in(&mut self) {
+        if self.vb_check_pending {
+            self.vb_check_pending = false;
+            if self.tvmr & 8 != 0 || self.vb_erase_pending {
+                self.vb_erase_pending = false;
+                self.vb_erase_active = true;
             }
         }
     }
 
     /// Called at the first HBlank after VBlank-OUT.
     pub fn frame_start(&mut self) {
+        if self.vb_erase_active {
+            self.vb_erase_active = false;
+            let e = self.erase;
+            let disp = 1 - self.draw_which;
+            for y in e.y_start..=e.y_end.min(511) {
+                self.erase_line(disp, y, &e);
+            }
+        }
         let fct = self.fbcr & 1 != 0;
         let fcm = self.fbcr & 2 != 0;
         if !fcm || (self.manual_pending && fct) {

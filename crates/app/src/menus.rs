@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cargosat_core::{CartKind, Region};
+use cargosat_core::{CartKind, Deinterlace, Region};
 use winit::keyboard::KeyCode;
 
 use crate::config::{self, EntryKind, RegionPref};
@@ -42,6 +42,7 @@ pub enum Action {
     Cart,
     Frameskip,
     ShowFps,
+    Deinterlace,
     Volume,
     Fullscreen,
     Touch,
@@ -58,6 +59,7 @@ impl Action {
                 | Action::Cart
                 | Action::Frameskip
                 | Action::ShowFps
+                | Action::Deinterlace
                 | Action::Volume
                 | Action::Fullscreen
                 | Action::Touch
@@ -403,11 +405,18 @@ impl App {
             CartKind::Ram1MB => "< 1 MB RAM >",
             CartKind::None => "< None >",
         };
+        let deinterlace = match self.cfg.deinterlace {
+            Deinterlace::Adaptive => "< Motion adaptive >",
+            Deinterlace::Blend => "< Blend fields >",
+            Deinterlace::Bob => "< Line doubling >",
+            Deinterlace::Weave => "< Interleave (CRT) >",
+        };
         let mut rows = vec![
             Row::value("Console region", region, Action::Region),
             Row::value("Expansion cartridge", cart, Action::Cart),
             Row::value("Skip frames when the machine is slow", yes_no(self.cfg.frameskip), Action::Frameskip),
             Row::value("Show frames per second", yes_no(self.cfg.show_fps), Action::ShowFps),
+            Row::value("High-resolution interlaced modes", deinterlace, Action::Deinterlace),
             Row::value("Volume", format!("< {}% >", self.cfg.volume), Action::Volume),
         ];
         if self.plat.file_dialogs {
@@ -621,6 +630,15 @@ impl App {
             }
             Action::ShowFps => {
                 self.cfg.show_fps = !self.cfg.show_fps;
+                self.cfg.save();
+            }
+            Action::Deinterlace => {
+                const ORDER: [Deinterlace; 4] = [Deinterlace::Adaptive, Deinterlace::Blend, Deinterlace::Bob, Deinterlace::Weave];
+                let i = ORDER.iter().position(|m| *m == self.cfg.deinterlace).unwrap_or(0) as i32;
+                self.cfg.deinterlace = ORDER[(i + d).rem_euclid(4) as usize];
+                if let Some(sys) = self.sys.as_mut() {
+                    sys.bus.vdp2.deinterlace = self.cfg.deinterlace;
+                }
                 self.cfg.save();
             }
             Action::Volume => {

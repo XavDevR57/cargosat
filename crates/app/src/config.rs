@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cargosat_core::{CartKind, Region};
+use cargosat_core::{CartKind, Deinterlace, Region};
 
 use crate::input::Bindings;
 
@@ -24,6 +24,7 @@ pub struct Config {
     pub last_dir: Option<PathBuf>,
     pub frameskip: bool,
     pub show_fps: bool,
+    pub deinterlace: Deinterlace,
     pub volume: u32,
     /// None: follow the platform default (on for Android).
     pub touch_overlay: Option<bool>,
@@ -66,6 +67,7 @@ impl Config {
             last_dir: None,
             frameskip: true,
             show_fps: false,
+            deinterlace: Deinterlace::default(),
             volume: 100,
             touch_overlay: None,
             recent: Vec::new(),
@@ -100,6 +102,14 @@ impl Config {
                 "last_dir" if !v.is_empty() => c.last_dir = Some(PathBuf::from(v)),
                 "frameskip" => c.frameskip = parse_bool(v, true),
                 "show_fps" => c.show_fps = parse_bool(v, false),
+                "deinterlace" => {
+                    c.deinterlace = match v.to_ascii_lowercase().as_str() {
+                        "weave" => Deinterlace::Weave,
+                        "bob" => Deinterlace::Bob,
+                        "blend" => Deinterlace::Blend,
+                        _ => Deinterlace::Adaptive,
+                    }
+                }
                 "volume" => c.volume = v.parse().unwrap_or(100).min(100),
                 "touch_overlay" => c.touch_overlay = Some(parse_bool(v, true)),
                 "recent" if !v.is_empty() && c.recent.len() < MAX_RECENT => c.recent.push(PathBuf::from(v)),
@@ -141,6 +151,14 @@ impl Config {
         s += &format!("cart = {cart}\n");
         s += &format!("frameskip = {}\n", self.frameskip);
         s += &format!("show_fps = {}\n", self.show_fps);
+        s += "# deinterlace (448/480/512-line modes): adaptive, blend, bob, weave\n";
+        let deinterlace = match self.deinterlace {
+            Deinterlace::Adaptive => "adaptive",
+            Deinterlace::Weave => "weave",
+            Deinterlace::Bob => "bob",
+            Deinterlace::Blend => "blend",
+        };
+        s += &format!("deinterlace = {deinterlace}\n");
         s += &format!("volume = {}\n", self.volume);
         s += &format!("last_dir = {}\n", p(&self.last_dir));
         if let Some(t) = self.touch_overlay {

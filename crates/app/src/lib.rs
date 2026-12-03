@@ -180,6 +180,7 @@ impl App {
         };
         let mut sys = Saturn::new(bios, default_region);
         sys.set_cart(self.cfg.cart);
+        sys.bus.vdp2.deinterlace = self.cfg.deinterlace;
         if let Ok(data) = std::fs::read(self.cfg.backup_path()) {
             sys.load_backup_ram(&data);
         }
