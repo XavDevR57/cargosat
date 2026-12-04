@@ -32,8 +32,9 @@ On Linux, first install: `libasound2-dev libudev-dev libgtk-3-dev pkg-config`
 Requirements: Android SDK + NDK, `cargo install cargo-apk`, then:
 
 ```
+cargo install cargo-apk
 rustup target add aarch64-linux-android armv7-linux-androideabi
-cargo apk build --release -p cargosat --lib
+cargo-apk build --release -p cargosat --lib
 ```
 
 Copy the BIOS and your games to
