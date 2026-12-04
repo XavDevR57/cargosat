@@ -17,6 +17,9 @@ pub mod button {
     pub const R: u16 = 1 << 12;
 }
 
+/// Players supported with a 6Player multitap on each port.
+pub const MAX_PLAYERS: usize = 12;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmpcAction {
     SlaveOn,
@@ -68,7 +71,15 @@ pub struct Smpc {
     next_cont_bit: bool,
     pub actions: Vec<SmpcAction>,
     pub irq: bool,
-    pub pads: [u16; 2],
+    /// Buttons of the pads on each port; index 0 is the pad plugged directly
+    /// or the first multitap connector.
+    pads: [[u16; 6]; 2],
+    /// Pads behind a 6Player multitap on each port; 0 means a single pad
+    /// plugged directly.
+    multitap: [u8; 2],
+    /// Peripheral data not yet transferred (reports longer than the 32 OREGs).
+    periph_queue: Vec<u8>,
+    periph_first: bool,
     pub region: Region,
     save_mem: [u8; 4],
     reset_nmi_enable: bool,
@@ -100,7 +111,10 @@ impl Smpc {
             next_cont_bit: true,
             actions: Vec::new(),
             irq: false,
-            pads: [0; 2],
+            pads: [[0; 6]; 2],
+            multitap: [0; 2],
+            periph_queue: Vec::new(),
+            periph_first: true,
             region,
             save_mem: [0; 4],
             reset_nmi_enable: false,
@@ -122,10 +136,41 @@ impl Smpc {
         self.executing = None;
         self.intback_wait_continue = false;
         self.intback_periph_pending = false;
+        self.periph_queue.clear();
         self.slave_on = false;
         self.sound_on = false;
         self.iosel = 0;
         self.ddr = [0; 2];
+    }
+
+    /// Connect `n` pads (1..=12): players 1 and 2 on the console ports, a
+    /// multitap on port 2 for 3 to 7 players, multitaps on both ports beyond.
+    pub fn set_players(&mut self, n: usize) {
+        let n = n.clamp(1, MAX_PLAYERS);
+        self.multitap = match n {
+            0..=2 => [0, 0],
+            3..=7 => [0, (n - 1) as u8],
+            _ => [6, (n - 6) as u8],
+        };
+    }
+
+    /// Port and connector of `player` for the current layout.
+    fn slot(&self, player: usize) -> Option<(usize, usize)> {
+        let first = self.multitap[0].max(1) as usize;
+        let second = self.multitap[1].max(1) as usize;
+        if player < first {
+            Some((0, player))
+        } else if player < first + second {
+            Some((1, player - first))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_pad(&mut self, player: usize, buttons: u16) {
+        if let Some((port, sub)) = self.slot(player) {
+            self.pads[port][sub] = buttons;
+        }
     }
 
     pub fn read(&mut self, a: u32) -> u8 {
@@ -154,6 +199,7 @@ impl Smpc {
                     if v & 0x40 != 0 {
                         // Break
                         self.intback_wait_continue = false;
+                        self.periph_queue.clear();
                         self.sr &= !0x20;
                         self.sf = false;
                     } else if (v & 0x80 != 0) == self.next_cont_bit {
@@ -192,6 +238,7 @@ impl Smpc {
             0x10 => {
                 self.next_cont_bit = true;
                 self.intback_periph_pending = false;
+                self.periph_queue.clear();
                 3000
             }
             0x0E | 0x0F | 0x0D => 30000,
@@ -314,38 +361,56 @@ impl Smpc {
         }
     }
 
-    fn write_peripheral_data(&mut self) {
-        self.oreg = [0; 32];
-        let mut o = 0usize;
+    /// Full peripheral report of both ports, as the SMPC lays it out in the OREGs.
+    fn peripheral_report(&self) -> Vec<u8> {
+        let mut out = Vec::new();
         for port in 0..2 {
             let mode = (self.ireg[1] >> (4 + port * 2)) & 3;
             if mode & 2 != 0 {
                 continue;
             }
-            let p = self.pads[port];
-            let b1 = !(bit(p, button::RIGHT, 7)
-                | bit(p, button::LEFT, 6)
-                | bit(p, button::DOWN, 5)
-                | bit(p, button::UP, 4)
-                | bit(p, button::START, 3)
-                | bit(p, button::A, 2)
-                | bit(p, button::C, 1)
-                | bit(p, button::B, 0));
-            let b2 = !(bit(p, button::R, 7) | bit(p, button::X, 6) | bit(p, button::Y, 5) | bit(p, button::Z, 4) | bit(p, button::L, 3));
-            let bytes = [0xF1, 0x02, b1, b2 | 0x07];
-            for b in bytes {
-                if o < 32 {
-                    self.oreg[o] = b;
-                    o += 1;
+            match self.multitap[port] {
+                0 => {
+                    out.push(0xF1);
+                    out.extend(pad_report(self.pads[port][0]));
+                }
+                n => {
+                    // 6Player: multitap ID 1 with 6 connectors, 0xFF for an empty one.
+                    out.push(0x16);
+                    for sub in 0..6 {
+                        if sub < n as usize {
+                            out.extend(pad_report(self.pads[port][sub]));
+                        } else {
+                            out.push(0xFF);
+                        }
+                    }
                 }
             }
         }
+        out
+    }
+
+    /// Transfer the next 32 bytes of peripheral data; SR.PDE asks the game to
+    /// continue when more remains.
+    fn write_peripheral_data(&mut self) {
+        if self.periph_queue.is_empty() {
+            self.periph_queue = self.peripheral_report();
+            self.periph_first = true;
+        }
+        self.oreg = [0; 32];
+        let n = self.periph_queue.len().min(32);
+        for (o, b) in self.oreg.iter_mut().zip(self.periph_queue.drain(..n)) {
+            *o = b;
+        }
         let modes = (self.ireg[1] >> 4) & 0xF;
-        self.sr = 0x80 | 0x40 | (modes & 0x0F);
+        let more = !self.periph_queue.is_empty();
+        self.sr = 0x80 | ((self.periph_first as u8) << 6) | ((more as u8) << 5) | modes;
+        self.periph_first = false;
+        self.intback_wait_continue = more;
     }
 
     fn read_port(&self, port: usize) -> u8 {
-        let p = self.pads[port];
+        let p = self.pads[port][0];
         let out = self.pdr[port];
         let ddr = self.ddr[port];
         let th = if ddr & 0x40 != 0 { out & 0x40 != 0 } else { true };
@@ -368,6 +433,7 @@ impl Smpc {
                 eprintln!("SMPC INTBACK cancelled at VBlank-IN");
             }
             self.intback_wait_continue = false;
+            self.periph_queue.clear();
             self.sr &= !0x20;
             self.sf = false;
         }
@@ -381,6 +447,20 @@ impl Smpc {
 #[inline]
 fn bit(p: u16, mask: u16, pos: u8) -> u8 {
     ((p & mask != 0) as u8) << pos
+}
+
+/// Digital pad report: ID 0 with 2 data bytes, buttons active low.
+fn pad_report(p: u16) -> [u8; 3] {
+    let b1 = !(bit(p, button::RIGHT, 7)
+        | bit(p, button::LEFT, 6)
+        | bit(p, button::DOWN, 5)
+        | bit(p, button::UP, 4)
+        | bit(p, button::START, 3)
+        | bit(p, button::A, 2)
+        | bit(p, button::C, 1)
+        | bit(p, button::B, 0));
+    let b2 = !(bit(p, button::R, 7) | bit(p, button::X, 6) | bit(p, button::Y, 5) | bit(p, button::Z, 4) | bit(p, button::L, 3));
+    [0x02, b1, b2 | 0x07]
 }
 
 fn host_time_secs() -> i64 {
@@ -459,5 +539,56 @@ mod tests {
         let t = 1_700_000_000;
         let bcd = rtc_to_bcd(t);
         assert_eq!(rtc_from_bcd(&bcd), Some(t));
+    }
+
+    fn intback_periph(s: &mut Smpc) {
+        s.ireg[0] = 0;
+        s.ireg[1] = 0x08;
+        s.write(0x1F, 0x10);
+        s.run(1_000_000);
+    }
+
+    fn continue_periph(s: &mut Smpc) {
+        let v = if s.next_cont_bit { 0x80 } else { 0 };
+        s.write(0x01, v);
+        s.run(1_000_000);
+    }
+
+    #[test]
+    fn two_direct_pads() {
+        let mut s = Smpc::new(Region::Europe);
+        s.set_players(2);
+        s.set_pad(1, button::START);
+        intback_periph(&mut s);
+        assert_eq!(&s.oreg[..8], &[0xF1, 0x02, 0xFF, 0xFF, 0xF1, 0x02, 0xF7, 0xFF]);
+        assert_eq!(s.sr & 0x60, 0x40);
+    }
+
+    #[test]
+    fn multitap_on_port_2() {
+        let mut s = Smpc::new(Region::Europe);
+        s.set_players(4);
+        s.set_pad(3, button::A);
+        intback_periph(&mut s);
+        // Port 1: direct pad. Port 2: multitap, players 2-4 on connectors 1-3.
+        assert_eq!(&s.oreg[..5], &[0xF1, 0x02, 0xFF, 0xFF, 0x16]);
+        assert_eq!(&s.oreg[5..14], &[0x02, 0xFF, 0xFF, 0x02, 0xFF, 0xFF, 0x02, 0xFB, 0xFF]);
+        assert_eq!(&s.oreg[14..17], &[0xFF, 0xFF, 0xFF]);
+        assert_eq!(s.sr & 0x60, 0x40);
+    }
+
+    #[test]
+    fn two_multitaps_need_a_continue() {
+        let mut s = Smpc::new(Region::Europe);
+        s.set_players(12);
+        s.set_pad(11, button::B);
+        intback_periph(&mut s);
+        assert_eq!(s.oreg[0], 0x16);
+        assert_eq!(s.oreg[19], 0x16);
+        assert_eq!(s.sr & 0x60, 0x60, "first chunk, more data pending");
+        continue_periph(&mut s);
+        // 38 bytes in total: the last 6 are player 12's report (connector 6 of port 2).
+        assert_eq!(&s.oreg[..6], &[0x02, 0xFF, 0xFF, 0x02, 0xFE, 0xFF]);
+        assert_eq!(s.sr & 0x60, 0x00);
     }
 }

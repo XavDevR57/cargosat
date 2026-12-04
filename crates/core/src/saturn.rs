@@ -123,11 +123,15 @@ impl Saturn {
         self.bus.cdb.has_disc()
     }
 
-    /// Set the button state of pad `port` (0 or 1), see `smpc::button`.
-    pub fn set_pad(&mut self, port: usize, buttons: u16) {
-        if port < 2 {
-            self.bus.smpc.pads[port] = buttons;
-        }
+    /// Number of connected pads (1..=12); beyond 2, 6Player multitaps are
+    /// plugged in (see `Smpc::set_players`).
+    pub fn set_players(&mut self, n: usize) {
+        self.bus.smpc.set_players(n);
+    }
+
+    /// Set the button state of the pad of `player` (0-based), see `smpc::button`.
+    pub fn set_pad(&mut self, player: usize, buttons: u16) {
+        self.bus.smpc.set_pad(player, buttons);
     }
 
     pub fn backup_ram(&self) -> &[u8] {

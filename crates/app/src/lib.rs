@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cargosat_core::{region_for_areas, Region, Saturn};
+use cargosat_core::{region_for_areas, Region, Saturn, MAX_PLAYERS};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -58,7 +58,9 @@ struct App {
     kb: Keyboard,
     pads: Gamepads,
     pad_snaps: Vec<PadSnapshot>,
-    pad_state: [u16; 2],
+    /// Gamepad (index into `pad_snaps`) driving each active player.
+    pad_owner: Vec<Option<usize>>,
+    pad_state: [u16; MAX_PLAYERS],
     nav_prev: u8,
     nav_time: Instant,
     nav_repeating: bool,
@@ -107,7 +109,8 @@ impl App {
             kb: Keyboard::default(),
             pads: Gamepads::new(),
             pad_snaps: Vec::new(),
-            pad_state: [0; 2],
+            pad_owner: Vec::new(),
+            pad_state: [0; MAX_PLAYERS],
             nav_prev: 0,
             nav_time: now,
             nav_repeating: false,
@@ -180,6 +183,7 @@ impl App {
         };
         let mut sys = Saturn::new(bios, default_region);
         sys.set_cart(self.cfg.cart);
+        sys.set_players(self.cfg.players);
         sys.bus.vdp2.deinterlace = self.cfg.deinterlace;
         if let Ok(data) = std::fs::read(self.cfg.backup_path()) {
             sys.load_backup_ram(&data);
@@ -366,6 +370,7 @@ impl App {
     fn step(&mut self) -> Instant {
         let now = Instant::now();
         self.pad_snaps = self.pads.poll();
+        self.pad_owner = input::assign_pads(&self.cfg.pad_choice, self.cfg.players, &self.pad_snaps);
         let fired = self.poll_nav(now);
 
         if self.menu.is_some() || self.sys.is_none() {
@@ -392,7 +397,10 @@ impl App {
             self.open_menu(Screen::Main);
             return now + MENU_TICK;
         }
-        self.pad_state = [self.port_pressed(0) | (t & !TOUCH_MENU), self.port_pressed(1)];
+        for p in 0..self.cfg.players {
+            self.pad_state[p] = self.player_pressed(p);
+        }
+        self.pad_state[0] |= t & !TOUCH_MENU;
 
         let Some(sys) = self.sys.as_mut() else { return now + MENU_TICK };
         if self.paused {
@@ -406,8 +414,9 @@ impl App {
         if behind > Duration::from_millis(250) {
             self.next_frame = now;
         }
-        sys.set_pad(0, self.pad_state[0]);
-        sys.set_pad(1, self.pad_state[1]);
+        for p in 0..self.cfg.players {
+            sys.set_pad(p, self.pad_state[p]);
+        }
 
         let n = if self.fast_forward { 4 } else { 1 };
         let skip = self.cfg.frameskip && !self.fast_forward && behind > frame_dur && self.skipped < 4;
@@ -781,7 +790,7 @@ pub fn run_desktop() {
                 let mut pads = Gamepads::new();
                 for _ in 0..20 {
                     for (i, s) in pads.poll().iter().enumerate() {
-                        println!("gamepad {}: {} -> {:?}", i + 1, s.name, s.active);
+                        println!("gamepad {}: {} -> {:?}", i + 1, s.id, s.active);
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }

@@ -4,11 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cargosat_core::{CartKind, Deinterlace, Region};
+use cargosat_core::{CartKind, Deinterlace, Region, MAX_PLAYERS};
 use winit::keyboard::KeyCode;
 
 use crate::config::{self, EntryKind, RegionPref};
-use crate::input::{self, Device, BUTTONS, NUM_BUTTONS};
+use crate::input::{self, Device, PadChoice, BUTTONS, NUM_BUTTONS};
 use crate::ui::{self, Layout, ListState, Page, Row};
 use crate::App;
 
@@ -33,7 +33,9 @@ pub enum Action {
     BiosOnly,
     Open(PathBuf),
     Enter(Option<PathBuf>),
-    Port,
+    Players,
+    Player,
+    Gamepad,
     Device,
     Bind(usize),
     BindAll,
@@ -53,7 +55,9 @@ impl Action {
     fn adjustable(&self) -> bool {
         matches!(
             self,
-            Action::Port
+            Action::Players
+                | Action::Player
+                | Action::Gamepad
                 | Action::Device
                 | Action::Region
                 | Action::Cart
@@ -75,7 +79,7 @@ pub enum Trigger {
 }
 
 pub struct Capture {
-    pub port: usize,
+    pub player: usize,
     pub device: Device,
     pub btn: usize,
     pub chain: bool,
@@ -91,7 +95,8 @@ pub struct MenuState {
     /// Browser directory; None lists the roots (drives).
     pub dir: Option<PathBuf>,
     pub entries: Vec<(PathBuf, EntryKind)>,
-    pub port: usize,
+    /// Player shown in the controller page (0-based).
+    pub player: usize,
     pub device: Device,
     pub capture: Option<Capture>,
 }
@@ -103,7 +108,7 @@ impl MenuState {
             list: ListState::default(),
             dir: None,
             entries: Vec::new(),
-            port: 0,
+            player: 0,
             device: Device::Keyboard,
             capture: None,
         }
@@ -124,6 +129,17 @@ fn file_label(p: &Path) -> String {
 
 fn stem(p: &Path) -> String {
     p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Where the pad of `player` is plugged with `players` pads (mirrors `Smpc::set_players`).
+fn connection(player: usize, players: usize) -> String {
+    match players {
+        0..=2 => format!("console port {}", player + 1),
+        3..=7 if player == 0 => "console port 1".into(),
+        3..=7 => format!("multitap on port 2, connector {}", player),
+        _ if player < 6 => format!("multitap on port 1, connector {}", player + 1),
+        _ => format!("multitap on port 2, connector {}", player - 5),
+    }
 }
 
 impl App {
@@ -270,7 +286,7 @@ impl App {
             rows.push(Row::button("Restart the console", Action::Reset));
         }
         rows.push(Row::button("Load a game", Action::GoLoad));
-        rows.push(Row::button("Configure the controller", Action::GoController));
+        rows.push(Row::button("Configure the controllers", Action::GoController));
         rows.push(Row::button("Options", Action::GoOptions));
         if self.plat.file_dialogs {
             rows.push(Row::button("Quit", Action::Quit));
@@ -332,32 +348,54 @@ impl App {
         }
     }
 
-    pub(crate) fn port_pressed(&self, port: usize) -> u16 {
-        let pad = self.pad_snaps.get(port).map(|s| &s.active[..]);
-        self.cfg.bindings.port_state(port, &self.kb.held, pad)
+    /// Gamepad assigned to `player`, if connected.
+    fn player_pad(&self, player: usize) -> Option<&input::PadSnapshot> {
+        self.pad_owner.get(player).copied().flatten().and_then(|i| self.pad_snaps.get(i))
+    }
+
+    pub(crate) fn player_pressed(&self, player: usize) -> u16 {
+        let pad = self.player_pad(player).map(|s| &s.active[..]);
+        self.cfg.bindings.player_state(player, &self.kb.held, pad)
+    }
+
+    fn gamepad_label(&self, player: usize) -> (String, u32) {
+        let pad = self.player_pad(player);
+        match (&self.cfg.pad_choice[player], pad) {
+            (PadChoice::Auto, Some(s)) => (format!("< Automatic: {} >", s.id), ui::VALUE),
+            (PadChoice::Auto, None) => ("< Automatic (none available) >".into(), ui::DIM),
+            (PadChoice::None, _) => ("< None (keyboard only) >".into(), ui::VALUE),
+            (PadChoice::Named(id), Some(_)) => (format!("< {id} >"), ui::VALUE),
+            (PadChoice::Named(id), None) => (format!("< {id} (not connected) >"), ui::WARN),
+        }
     }
 
     fn page_controller(&self, m: &MenuState) -> Page<Action> {
+        let players = self.cfg.players;
         let mut rows = Vec::new();
-        rows.push(Row::value("Console port", format!("< Port {} >", m.port + 1), Action::Port));
+        rows.push(Row::value("Number of players", format!("< {players} >"), Action::Players));
+        if players > 2 {
+            rows.push(Row::info("More than 2 players: the console gets 6Player multitaps (the game must support them)."));
+        }
+        rows.push(Row::section("Player settings"));
+        rows.push(Row::value("Player", format!("< Player {} >", m.player + 1), Action::Player));
+        rows.push(Row::info(format!("Plugged into the {}.", connection(m.player, players))));
+        let (pad, pad_color) = self.gamepad_label(m.player);
+        rows.push(Row::value("Gamepad", pad, Action::Gamepad).color(pad_color));
+        if !self.plat.file_dialogs {
+            rows.push(Row::info("Physical gamepads: not supported on this platform."));
+        } else if self.pad_snaps.is_empty() {
+            rows.push(Row::info("No gamepad connected."));
+        }
         let dev = match m.device {
             Device::Keyboard => "< Keyboard >",
             Device::Gamepad => "< Gamepad >",
         };
-        rows.push(Row::value("Device", dev, Action::Device));
-        match (m.device, self.pad_snaps.get(m.port)) {
-            (Device::Gamepad, Some(s)) => rows.push(Row::info(format!("Gamepad detected: {}", s.name))),
-            (Device::Gamepad, None) => rows.push(Row::info(if self.plat.file_dialogs {
-                "No gamepad connected for this port (the 1st gamepad goes to port 1, the 2nd to port 2)."
-            } else {
-                "Physical gamepads: not supported on this platform."
-            })),
-            (Device::Keyboard, _) => rows.push(Row::info("Test: pressed buttons are shown in green.")),
-        }
+        rows.push(Row::value("Bindings shown", dev, Action::Device));
+        rows.push(Row::info("Test: pressed buttons are shown in green."));
         rows.push(Row::section("Saturn pad buttons"));
-        let pressed = self.port_pressed(m.port);
+        let pressed = self.player_pressed(m.player);
         for (i, d) in BUTTONS.iter().enumerate() {
-            let names = self.cfg.bindings.get(m.port, m.device, i);
+            let names = self.cfg.bindings.get(m.player, m.device, i);
             let capturing = m.capture.as_ref().map(|c| c.btn == i).unwrap_or(false);
             let (value, color) = if capturing {
                 ("…".to_string(), ui::WARN)
@@ -371,7 +409,15 @@ impl App {
         }
         rows.push(Row::section("Actions"));
         rows.push(Row::button("Configure all buttons in a row", Action::BindAll));
-        rows.push(Row::button("Restore this port's default settings", Action::ResetBindings));
+        rows.push(Row::button("Restore this player's default settings", Action::ResetBindings));
+        if !self.pad_snaps.is_empty() {
+            rows.push(Row::section("Connected gamepads"));
+            for (i, s) in self.pad_snaps.iter().enumerate() {
+                let owner = self.pad_owner.iter().position(|o| *o == Some(i));
+                let who = owner.map_or("not used".to_string(), |p| format!("Player {}", p + 1));
+                rows.push(Row::info(format!("{}: {who}", s.id)));
+            }
+        }
         rows.push(Row::button("Back", Action::GoMain));
         let banner = m.capture.as_ref().map(|c| {
             let what = match c.device {
@@ -386,9 +432,9 @@ impl App {
         });
         Page {
             title: "Controller setup".into(),
-            lines: vec!["Choose a button, then press the key or gamepad button you want.".into()],
+            lines: vec!["Choose a player and a button, then press the key or gamepad button you want.".into()],
             rows,
-            hint: "Enter: change   Del: clear   Left/Right: port or device   Esc: menu".into(),
+            hint: "Enter: change   Del: clear   Left/Right: change value   Esc: menu".into(),
             banner,
         }
     }
@@ -548,8 +594,8 @@ impl App {
             KeyCode::Backspace => self.menu_back(),
             KeyCode::Delete => {
                 if let Some(Action::Bind(i)) = self.focused_action() {
-                    let (port, dev) = self.menu.as_ref().map(|m| (m.port, m.device)).unwrap();
-                    self.cfg.bindings.set(port, dev, i, Vec::new());
+                    let (player, dev) = self.menu.as_ref().map(|m| (m.player, m.device)).unwrap();
+                    self.cfg.bindings.set(player, dev, i, Vec::new());
                     self.cfg.save();
                 }
             }
@@ -588,10 +634,47 @@ impl App {
                 self.set_dir(dir);
                 self.fix_focus();
             }
-            Action::Port => {
-                if let Some(m) = self.menu.as_mut() {
-                    m.port ^= 1;
+            Action::Players => {
+                let n = self.cfg.players as i32 + d;
+                self.cfg.players = if n > MAX_PLAYERS as i32 && t == Trigger::Accept { 1 } else { n.clamp(1, MAX_PLAYERS as i32) as usize };
+                let players = self.cfg.players;
+                if let Some(sys) = self.sys.as_mut() {
+                    sys.set_players(players);
                 }
+                if let Some(m) = self.menu.as_mut() {
+                    m.player = m.player.min(players - 1);
+                }
+                self.cfg.save();
+            }
+            Action::Player => {
+                let players = self.cfg.players as i32;
+                if let Some(m) = self.menu.as_mut() {
+                    m.player = (m.player as i32 + d).rem_euclid(players) as usize;
+                }
+            }
+            Action::Gamepad => {
+                // Automatic, then every connected gamepad, then none.
+                let player = self.menu.as_ref().map_or(0, |m| m.player);
+                let mut order = vec![PadChoice::Auto];
+                order.extend(self.pad_snaps.iter().map(|s| PadChoice::Named(s.id.clone())));
+                order.push(PadChoice::None);
+                let cur = &self.cfg.pad_choice[player];
+                if !order.contains(cur) {
+                    order.insert(order.len() - 1, cur.clone());
+                }
+                let i = order.iter().position(|c| c == cur).unwrap_or(0) as i32;
+                let next = order[(i + d).rem_euclid(order.len() as i32) as usize].clone();
+                // A gamepad drives a single player: whoever had it chosen goes back to automatic.
+                if let PadChoice::Named(_) = next {
+                    for c in self.cfg.pad_choice.iter_mut() {
+                        if *c == next {
+                            *c = PadChoice::Auto;
+                        }
+                    }
+                }
+                self.cfg.pad_choice[player] = next;
+                self.pad_owner = input::assign_pads(&self.cfg.pad_choice, self.cfg.players, &self.pad_snaps);
+                self.cfg.save();
             }
             Action::Device => {
                 if let Some(m) = self.menu.as_mut() {
@@ -601,10 +684,11 @@ impl App {
             Action::Bind(i) => self.start_capture(i, false),
             Action::BindAll => self.start_capture(0, true),
             Action::ResetBindings => {
-                if let Some(port) = self.menu.as_ref().map(|m| m.port) {
-                    self.cfg.bindings.reset_port(port);
+                if let Some(player) = self.menu.as_ref().map(|m| m.player) {
+                    self.cfg.bindings.reset_player(player);
+                    self.cfg.pad_choice[player] = PadChoice::Auto;
                     self.cfg.save();
-                    self.say(format!("Default settings restored for port {}", port + 1));
+                    self.say(format!("Default settings restored for player {}", player + 1));
                 }
             }
             Action::Region => {
@@ -666,7 +750,7 @@ impl App {
             page.rows.iter().position(|r| r.action == Some(Action::Bind(btn)))
         };
         if let Some(m) = self.menu.as_mut() {
-            m.capture = Some(Capture { port: m.port, device: m.device, btn, chain, ignore, started: Instant::now() });
+            m.capture = Some(Capture { player: m.player, device: m.device, btn, chain, ignore, started: Instant::now() });
             if let Some(r) = row {
                 m.list.focus = r;
             }
@@ -674,14 +758,20 @@ impl App {
         self.fix_focus();
     }
 
+    /// Inputs held on the gamepad of the player being configured, or on any
+    /// gamepad when that player has none.
     fn active_pad_inputs(&self) -> Vec<String> {
-        self.pad_snaps.iter().flat_map(|s| s.active.iter().cloned()).collect()
+        let player = self.menu.as_ref().map_or(0, |m| m.player);
+        match self.player_pad(player) {
+            Some(s) => s.active.clone(),
+            None => self.pad_snaps.iter().flat_map(|s| s.active.iter().cloned()).collect(),
+        }
     }
 
     fn finish_capture(&mut self, names: Option<Vec<String>>) {
         let Some(c) = self.menu.as_mut().and_then(|m| m.capture.take()) else { return };
         if let Some(n) = names {
-            self.cfg.bindings.set(c.port, c.device, c.btn, n);
+            self.cfg.bindings.set(c.player, c.device, c.btn, n);
             self.cfg.save();
             if c.chain && c.btn + 1 < NUM_BUTTONS {
                 self.start_capture(c.btn + 1, true);

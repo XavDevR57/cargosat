@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use cargosat_core::button;
+use cargosat_core::{button, MAX_PLAYERS};
 use winit::keyboard::KeyCode;
 
 use crate::font;
@@ -65,65 +65,77 @@ fn contains(list: &[String], name: &str) -> bool {
     list.iter().any(|k| k.eq_ignore_ascii_case(name))
 }
 
+/// Split `p<N>_<rest>` into the 0-based player and `rest`.
+pub fn player_key(k: &str) -> Option<(usize, &str)> {
+    let digits = k.strip_prefix('p')?;
+    let end = digits.find('_')?;
+    let n: usize = digits[..end].parse().ok()?;
+    (1..=MAX_PLAYERS).contains(&n).then(|| (n - 1, &digits[end + 1..]))
+}
+
+type ButtonTable = Vec<[Vec<String>; NUM_BUTTONS]>;
+
 #[derive(Clone)]
 pub struct Bindings {
-    keys: [[Vec<String>; NUM_BUTTONS]; 2],
-    pads: [[Vec<String>; NUM_BUTTONS]; 2],
+    keys: ButtonTable,
+    pads: ButtonTable,
 }
 
 impl Bindings {
     pub fn defaults() -> Bindings {
-        let mut b = Bindings { keys: Default::default(), pads: Default::default() };
-        b.reset_port(0);
-        b.reset_port(1);
+        let mut b = Bindings { keys: vec![Default::default(); MAX_PLAYERS], pads: vec![Default::default(); MAX_PLAYERS] };
+        for p in 0..MAX_PLAYERS {
+            b.reset_player(p);
+        }
         b
     }
 
-    pub fn reset_port(&mut self, port: usize) {
+    /// Default bindings: the keyboard drives player 1, every player gets the
+    /// standard gamepad layout.
+    pub fn reset_player(&mut self, player: usize) {
         for i in 0..NUM_BUTTONS {
-            self.keys[port][i] = if port == 0 { split(DEFAULT_KEYS_P1[i]) } else { Vec::new() };
-            self.pads[port][i] = split(DEFAULT_PAD[i]);
+            self.keys[player][i] = if player == 0 { split(DEFAULT_KEYS_P1[i]) } else { Vec::new() };
+            self.pads[player][i] = split(DEFAULT_PAD[i]);
         }
     }
 
-    fn table(&self, dev: Device) -> &[[Vec<String>; NUM_BUTTONS]; 2] {
+    fn table(&self, dev: Device) -> &ButtonTable {
         match dev {
             Device::Keyboard => &self.keys,
             Device::Gamepad => &self.pads,
         }
     }
 
-    pub fn get(&self, port: usize, dev: Device, btn: usize) -> &[String] {
-        &self.table(dev)[port][btn]
+    pub fn get(&self, player: usize, dev: Device, btn: usize) -> &[String] {
+        &self.table(dev)[player][btn]
     }
 
     /// Bind `names` to a button; the same inputs are removed from the other
-    /// buttons of that port so one key never drives two buttons by accident.
-    pub fn set(&mut self, port: usize, dev: Device, btn: usize, names: Vec<String>) {
+    /// buttons of that player so one key never drives two buttons by accident.
+    pub fn set(&mut self, player: usize, dev: Device, btn: usize, names: Vec<String>) {
         let t = match dev {
             Device::Keyboard => &mut self.keys,
             Device::Gamepad => &mut self.pads,
         };
-        for (i, list) in t[port].iter_mut().enumerate() {
+        for (i, list) in t[player].iter_mut().enumerate() {
             if i != btn {
                 list.retain(|k| !contains(&names, k));
             }
         }
-        t[port][btn] = names;
+        t[player][btn] = names;
     }
 
-    /// Parse `p1_key_a = KeyZ`, `p2_pad_up = DPadUp,LeftStickY+` (and legacy `key_a`).
+    /// Parse `p1_key_a = KeyZ`, `p3_pad_up = DPadUp,LeftStickY+` (and legacy `key_a`).
     pub fn from_entries(entries: &[(String, String)]) -> Bindings {
         let mut b = Bindings::defaults();
         for (k, v) in entries {
             let k = k.to_ascii_lowercase();
-            let (port, dev, id) = if let Some(id) = k.strip_prefix("key_") {
+            let (player, dev, id) = if let Some(id) = k.strip_prefix("key_") {
                 (0, Device::Keyboard, id)
-            } else if k.len() > 7 && (k.starts_with("p1_") || k.starts_with("p2_")) {
-                let port = if k.starts_with("p1_") { 0 } else { 1 };
-                match (k[3..].strip_prefix("key_"), k[3..].strip_prefix("pad_")) {
-                    (Some(id), _) => (port, Device::Keyboard, id),
-                    (_, Some(id)) => (port, Device::Gamepad, id),
+            } else if let Some((player, rest)) = player_key(&k) {
+                match (rest.strip_prefix("key_"), rest.strip_prefix("pad_")) {
+                    (Some(id), _) => (player, Device::Keyboard, id),
+                    (_, Some(id)) => (player, Device::Gamepad, id),
                     _ => continue,
                 }
             } else {
@@ -134,37 +146,98 @@ impl Bindings {
                     Device::Keyboard => &mut b.keys,
                     Device::Gamepad => &mut b.pads,
                 };
-                t[port][i] = split(v);
+                t[player][i] = split(v);
             }
         }
         b
     }
 
-    pub fn entries(&self) -> Vec<(String, String)> {
+    pub fn same_player(&self, other: &Bindings, player: usize) -> bool {
+        self.keys[player] == other.keys[player] && self.pads[player] == other.pads[player]
+    }
+
+    /// Entries for the first `players` players.
+    pub fn entries(&self, players: usize) -> Vec<(String, String)> {
         let mut v = Vec::new();
-        for port in 0..2 {
+        for player in 0..players.min(MAX_PLAYERS) {
             for (dev, tag) in [(Device::Keyboard, "key"), (Device::Gamepad, "pad")] {
                 for (i, d) in BUTTONS.iter().enumerate() {
-                    v.push((format!("p{}_{}_{}", port + 1, tag, d.id), self.get(port, dev, i).join(",")));
+                    v.push((format!("p{}_{}_{}", player + 1, tag, d.id), self.get(player, dev, i).join(",")));
                 }
             }
         }
         v
     }
 
-    /// Saturn pad bits for `port` given held keys and the active inputs of
-    /// the gamepad assigned to that port.
-    pub fn port_state(&self, port: usize, held: &[String], pad: Option<&[String]>) -> u16 {
+    /// Saturn pad bits for `player` given held keys and the active inputs of
+    /// the gamepad assigned to that player.
+    pub fn player_state(&self, player: usize, held: &[String], pad: Option<&[String]>) -> u16 {
         let mut s = 0;
         for (i, d) in BUTTONS.iter().enumerate() {
-            let k = self.keys[port][i].iter().any(|k| contains(held, k));
-            let p = pad.map(|a| self.pads[port][i].iter().any(|n| contains(a, n))).unwrap_or(false);
+            let k = self.keys[player][i].iter().any(|k| contains(held, k));
+            let p = pad.map(|a| self.pads[player][i].iter().any(|n| contains(a, n))).unwrap_or(false);
             if k || p {
                 s |= d.bit;
             }
         }
         s
     }
+}
+
+/// Which physical gamepad drives a player.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PadChoice {
+    /// The next connected gamepad not claimed by another player.
+    Auto,
+    /// Keyboard only.
+    None,
+    /// A specific gamepad, by `PadSnapshot::id`.
+    Named(String),
+}
+
+impl PadChoice {
+    pub fn parse(v: &str) -> PadChoice {
+        match v.trim() {
+            "" | "auto" => PadChoice::Auto,
+            "none" => PadChoice::None,
+            s => PadChoice::Named(s.to_string()),
+        }
+    }
+
+    pub fn to_config(&self) -> String {
+        match self {
+            PadChoice::Auto => "auto".into(),
+            PadChoice::None => "none".into(),
+            PadChoice::Named(s) => s.clone(),
+        }
+    }
+}
+
+/// Gamepad index (into `snaps`) driving each of the first `players` players.
+/// Players with a named gamepad get it when connected; the others, in player
+/// order, take the remaining gamepads in connection order.
+pub fn assign_pads(choices: &[PadChoice], players: usize, snaps: &[PadSnapshot]) -> Vec<Option<usize>> {
+    let mut taken = vec![false; snaps.len()];
+    let mut out = vec![None; players];
+    for (p, c) in choices.iter().enumerate().take(players) {
+        if let PadChoice::Named(id) = c {
+            if let Some(i) = snaps.iter().position(|s| &s.id == id) {
+                if !taken[i] {
+                    taken[i] = true;
+                    out[p] = Some(i);
+                }
+            }
+        }
+    }
+    for (p, c) in choices.iter().enumerate().take(players) {
+        if *c == PadChoice::Auto {
+            if let Some(i) = taken.iter().position(|t| !t) {
+                taken[i] = true;
+                out[p] = Some(i);
+            }
+        }
+    }
+    out
 }
 
 pub fn key_name(code: KeyCode) -> String {
@@ -262,7 +335,18 @@ impl Keyboard {
 #[derive(Clone, Default)]
 pub struct PadSnapshot {
     pub name: String,
+    /// Name made unique among connected gamepads ("Name #2" for a second
+    /// identical model), used to remember player assignments.
+    pub id: String,
     pub active: Vec<String>,
+}
+
+/// Fill `PadSnapshot::id` from the names, in connection order.
+fn number_duplicates(snaps: &mut [PadSnapshot]) {
+    for i in 0..snaps.len() {
+        let n = snaps[..i].iter().filter(|s| s.name == snaps[i].name).count();
+        snaps[i].id = if n == 0 { snaps[i].name.clone() } else { format!("{} #{}", snaps[i].name, n + 1) };
+    }
 }
 
 /// Menu navigation bits derived from any gamepad, independent of bindings.
@@ -318,7 +402,7 @@ impl Gamepads {
         }
     }
 
-    /// Snapshots of connected gamepads, in connection order (pad n -> port n).
+    /// Snapshots of connected gamepads, in connection order.
     #[cfg(not(target_os = "android"))]
     pub fn poll(&mut self) -> Vec<PadSnapshot> {
         use gilrs::{Axis, Button};
@@ -355,7 +439,7 @@ impl Gamepads {
         while g.next_event().is_some() {}
         let mut out = Vec::new();
         for (_, pad) in g.gamepads() {
-            let mut s = PadSnapshot { name: pad.name().to_string(), active: Vec::new() };
+            let mut s = PadSnapshot { name: pad.name().to_string(), id: String::new(), active: Vec::new() };
             for (b, n) in PAD_BUTTONS {
                 if pad.is_pressed(b) {
                     s.active.push(n.to_string());
@@ -371,6 +455,7 @@ impl Gamepads {
             }
             out.push(s);
         }
+        number_duplicates(&mut out);
         out
     }
 
@@ -515,5 +600,40 @@ fn ring(buf: &mut [u32], w: usize, h: usize, cx: f32, cy: f32, r: f32, thick: f3
                 *p = ((*p >> 1) & 0x7F7F7F) + 0x505050;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pads(names: &[&str]) -> Vec<PadSnapshot> {
+        let mut v: Vec<PadSnapshot> = names.iter().map(|n| PadSnapshot { name: n.to_string(), ..Default::default() }).collect();
+        number_duplicates(&mut v);
+        v
+    }
+
+    #[test]
+    fn duplicate_models_get_numbered() {
+        let v = pads(&["Xbox", "DualSense", "Xbox"]);
+        let ids: Vec<&str> = v.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["Xbox", "DualSense", "Xbox #2"]);
+    }
+
+    #[test]
+    fn named_pads_first_then_automatic_in_order() {
+        let snaps = pads(&["Xbox", "DualSense", "Xbox"]);
+        let choices = [PadChoice::Auto, PadChoice::Named("Xbox".into()), PadChoice::None, PadChoice::Auto];
+        assert_eq!(assign_pads(&choices, 4, &snaps), [Some(1), Some(0), None, Some(2)]);
+        // Only the first 2 players are active.
+        assert_eq!(assign_pads(&choices, 2, &snaps), [Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn player_keys() {
+        assert_eq!(player_key("p1_key_a"), Some((0, "key_a")));
+        assert_eq!(player_key("p12_gamepad"), Some((11, "gamepad")));
+        assert_eq!(player_key("p13_gamepad"), None);
+        assert_eq!(player_key("players"), None);
     }
 }

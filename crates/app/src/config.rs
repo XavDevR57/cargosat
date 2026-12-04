@@ -3,9 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cargosat_core::{CartKind, Deinterlace, Region};
+use cargosat_core::{CartKind, Deinterlace, Region, MAX_PLAYERS};
 
-use crate::input::Bindings;
+use crate::input::{self, Bindings, PadChoice};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionPref {
@@ -29,6 +29,10 @@ pub struct Config {
     /// None: follow the platform default (on for Android).
     pub touch_overlay: Option<bool>,
     pub recent: Vec<PathBuf>,
+    /// Connected Saturn pads (1..=MAX_PLAYERS); more than 2 uses multitaps.
+    pub players: usize,
+    /// Gamepad assignment of each player (MAX_PLAYERS entries).
+    pub pad_choice: Vec<PadChoice>,
     pub bindings: Bindings,
 }
 
@@ -71,6 +75,8 @@ impl Config {
             volume: 100,
             touch_overlay: None,
             recent: Vec::new(),
+            players: 2,
+            pad_choice: vec![PadChoice::Auto; MAX_PLAYERS],
             bindings: Bindings::defaults(),
         };
         let mut binding_entries = Vec::new();
@@ -113,10 +119,13 @@ impl Config {
                 "volume" => c.volume = v.parse().unwrap_or(100).min(100),
                 "touch_overlay" => c.touch_overlay = Some(parse_bool(v, true)),
                 "recent" if !v.is_empty() && c.recent.len() < MAX_RECENT => c.recent.push(PathBuf::from(v)),
-                _ if k.starts_with("key_") || k.starts_with("p1_") || k.starts_with("p2_") => {
-                    binding_entries.push((k.clone(), v.to_string()))
-                }
-                _ => {}
+                "players" => c.players = v.parse().unwrap_or(2).clamp(1, MAX_PLAYERS),
+                _ if k.starts_with("key_") => binding_entries.push((k.clone(), v.to_string())),
+                _ => match input::player_key(&k) {
+                    Some((p, "gamepad")) => c.pad_choice[p] = PadChoice::parse(v),
+                    Some(_) => binding_entries.push((k.clone(), v.to_string())),
+                    None => {}
+                },
             }
         }
         c.bindings = Bindings::from_entries(&binding_entries);
@@ -167,9 +176,21 @@ impl Config {
         for r in &self.recent {
             s += &format!("recent = {}\n", r.display());
         }
-        s += "# Controller bindings: p<port>_<key|pad>_<button> = name[,name...]\n";
+        s += "# players: 1 to 12 (3 to 7 use a 6Player multitap on port 2, 8 to 12 one on each port)\n";
+        s += &format!("players = {}\n", self.players);
+        s += "# Gamepad of each player: p<player>_gamepad = auto, none or the gamepad name\n";
+        let defaults = Bindings::defaults();
+        let customized = (0..MAX_PLAYERS)
+            .rev()
+            .find(|&p| self.pad_choice[p] != PadChoice::Auto || !self.bindings.same_player(&defaults, p))
+            .map_or(0, |p| p + 1);
+        let saved = self.players.max(2).max(customized);
+        for (p, c) in self.pad_choice.iter().enumerate().take(saved) {
+            s += &format!("p{}_gamepad = {}\n", p + 1, c.to_config());
+        }
+        s += "# Controller bindings: p<player>_<key|pad>_<button> = name[,name...]\n";
         s += "# buttons: up down left right start a b c x y z l r\n";
-        for (k, v) in self.bindings.entries() {
+        for (k, v) in self.bindings.entries(saved) {
             s += &format!("{k} = {v}\n");
         }
         let _ = fs::create_dir_all(&self.dir);

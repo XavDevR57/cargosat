@@ -20,5 +20,5 @@ pub mod vdp2;
 pub use cart::CartKind;
 pub use disc::DiscError;
 pub use saturn::{region_for_areas, DiscInfo, Saturn};
-pub use smpc::{button, Region};
+pub use smpc::{button, Region, MAX_PLAYERS};
 pub use vdp2::Deinterlace;

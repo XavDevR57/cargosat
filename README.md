@@ -49,11 +49,12 @@ or the on-screen MENU button) pauses the game and reopens the menu.
 - **Load a game**: built-in file browser (folders, CUE/ISO/BIN discs,
   drives on Windows), recent games, the system file dialog, or booting without a disc
   (BIOS menu). Choosing a 512 KB file registers it as the BIOS.
-- **Configure the controller**: pick the port (1 or 2) and the device (keyboard or
-  gamepad) with Left/Right, then a Saturn button. Then press the key or gamepad button
-  you want (Escape cancels, Delete clears). "Configure all buttons in a row" walks
-  through all 13 buttons.
-  Pressed buttons are shown in green, for testing.
+- **Configure the controllers**: set the number of players (1 to 12), then for each
+  player choose the gamepad that drives it (automatic, a specific connected gamepad, or
+  none for keyboard only) and its bindings. Pick which bindings to show (keyboard or
+  gamepad) with Left/Right, then a Saturn button, and press the key or gamepad button you
+  want (Escape cancels, Delete clears). "Configure all buttons in a row" walks through all
+  13 buttons. Pressed buttons are shown in green, for testing.
 - **Options**: region, cartridge, frame skipping, FPS display, volume, fullscreen,
   touch controls, BIOS.
 
@@ -62,7 +63,7 @@ the window. The BIOS is also searched for automatically (executable folder, curr
 folder, configuration folder) or can be passed with `--bios path/bios.bin`.
 The console region is picked automatically from the disc.
 
-Default controls (port 1, can be changed in the menu):
+Default controls (player 1, can be changed in the menu):
 
 | Key | Action |
 |---|---|
@@ -79,10 +80,16 @@ Default controls (port 1, can be changed in the menu):
 | F10 | Show FPS |
 | F11 or Alt+Enter | Fullscreen |
 
-Gamepads (XInput, DirectInput, evdev) are detected automatically: the first one goes to
-port 1, the second to port 2. `cargosat --list-gamepads` prints the detected gamepads
-and the buttons being pressed (diagnostics). On Android, touch controls are drawn over
-the game.
+Gamepads (XInput, DirectInput, evdev) are detected automatically. Each gamepad drives one
+player: players set to "automatic" take the connected gamepads in connection order, after
+the gamepads explicitly chosen for other players. `cargosat --list-gamepads` prints the
+detected gamepads and the buttons being pressed (diagnostics). On Android, touch controls
+are drawn over the game and drive player 1.
+
+Players 1 and 2 are plugged into the console ports. With 3 to 7 players, a 6Player
+multitap is plugged into port 2 (players 2 to 7); with 8 to 12 players, one multitap on
+each port (players 1 to 6, then 7 to 12). Only games that support the multitap (for
+example Saturn Bomberman, or Guardian Heroes in versus mode) see the extra players.
 
 Saves (the console's internal RAM) are written to the configuration folder:
 `%APPDATA%\cargosat` (Windows), `~/.config/cargosat` (Linux).
@@ -96,6 +103,8 @@ region = auto        # auto, jp, us, eu
 cart = ram4          # 4 MB RAM cartridge (ram4), 1 MB (ram1) or none (none)
 frameskip = true     # skip drawing frames when the machine is too slow
 volume = 100
+players = 4          # 1 to 12 (multitaps beyond 2)
+p2_gamepad = auto    # gamepad of player 2: auto, none, or its name ("Name #2" for a 2nd identical one)
 p1_key_a = KeyZ                   # keyboard: winit key names (KeyZ, ArrowUp, Enter...)
 p1_key_start = Enter,Space        # several inputs separated by commas
 p1_pad_up = DPadUp,LeftStickY+    # gamepad: buttons and stick directions
