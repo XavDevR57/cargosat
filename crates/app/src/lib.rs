@@ -360,6 +360,7 @@ impl App {
             self.capture_poll();
             return;
         }
+        self.sync_bindings_shown();
         if fired & nav::UP != 0 {
             self.menu_step(-1);
         }

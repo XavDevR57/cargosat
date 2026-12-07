@@ -98,6 +98,9 @@ pub struct MenuState {
     /// Player shown in the controller page (0-based).
     pub player: usize,
     pub device: Device,
+    /// Player and device `device` was last set to automatically; a manual
+    /// choice stands until this changes.
+    auto_device: Option<(usize, Device)>,
     pub capture: Option<Capture>,
 }
 
@@ -110,6 +113,7 @@ impl MenuState {
             entries: Vec::new(),
             player: 0,
             device: Device::Keyboard,
+            auto_device: None,
             capture: None,
         }
     }
@@ -741,6 +745,22 @@ impl App {
                 self.cfg.save();
             }
             Action::PickBios => self.pick_bios(),
+        }
+        self.sync_bindings_shown();
+    }
+
+    /// Shows the gamepad bindings when the player being configured has a
+    /// gamepad, the keyboard ones otherwise.
+    pub(crate) fn sync_bindings_shown(&mut self) {
+        let Some(player) = self.menu.as_ref().filter(|m| m.capture.is_none()).map(|m| m.player) else {
+            return;
+        };
+        let auto = if self.player_pad(player).is_some() { Device::Gamepad } else { Device::Keyboard };
+        if let Some(m) = self.menu.as_mut() {
+            if m.auto_device != Some((player, auto)) {
+                m.auto_device = Some((player, auto));
+                m.device = auto;
+            }
         }
     }
 
