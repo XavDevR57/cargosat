@@ -288,9 +288,9 @@ impl App {
         let mut rows = Vec::new();
         if self.sys.is_some() {
             rows.push(Row::button("Resume game", Action::Resume));
-            rows.push(Row::button("Restart the console", Action::Reset));
+            rows.push(Row::button("Reset the console", Action::Reset));
         }
-        rows.push(Row::button("Load a game", Action::GoLoad));
+        rows.push(Row::button("Start a game", Action::GoLoad));
         rows.push(Row::button("Configure the controllers", Action::GoController));
         rows.push(Row::button("Options", Action::GoOptions));
         if self.plat.file_dialogs {
