@@ -154,6 +154,22 @@ impl Saturn {
         std::mem::take(&mut self.bus.backup_dirty)
     }
 
+    /// Memory of the backup cartridge (empty when another cartridge is inserted).
+    pub fn cart_backup(&self) -> &[u8] {
+        self.bus.cart.backup()
+    }
+
+    /// Load a saved backup cartridge image; an image of another capacity or
+    /// unformatted is replaced by an empty formatted one.
+    pub fn load_cart_backup(&mut self, data: &[u8]) {
+        self.bus.cart.load_backup(data);
+    }
+
+    /// True (once) when the backup cartridge changed since the last call.
+    pub fn take_cart_backup_dirty(&mut self) -> bool {
+        self.bus.cart.take_dirty()
+    }
+
     /// Displayed image: (pixels 0x00RRGGBB, width, height, row stride).
     pub fn framebuffer(&self) -> (&[u32], usize, usize, usize) {
         let v = &self.bus.vdp2;

@@ -1,7 +1,7 @@
 //! Headless boot runner for debugging: boots a disc, prints CPU/CD activity and
 //! saves screenshots as PNG.
 //!
-//! `cargo run --release -p cargosat-core --example headless -- <bios> <disc.cue> [frames] [out_dir]
+//! `cargo run --release -p cargosat-core --example headless -- <bios> <disc.cue|none> [frames] [out_dir]
 //!  [--trace] [--trace-cd] [--trace-smpc] [--watch=HEXADDR]`
 
 use std::path::{Path, PathBuf};
@@ -22,11 +22,16 @@ fn main() {
     std::fs::create_dir_all(&out).unwrap();
 
     let mut s = Saturn::new(bios, Region::Europe);
-    let info = s.load_disc(Path::new(pos[1])).expect("disc");
-    let region = region_for_areas(&info.areas, Region::Europe);
-    s.set_region(region);
-    s.reset();
-    println!("disc: {} [{}] areas={} -> {:?}", info.title, info.product, info.areas, region);
+    if pos[1].as_str() != "none" {
+        let info = s.load_disc(Path::new(pos[1])).expect("disc");
+        let region = region_for_areas(&info.areas, Region::Europe);
+        s.set_region(region);
+        s.reset();
+        println!("disc: {} [{}] areas={} -> {:?}", info.title, info.product, info.areas, region);
+    }
+    if flags.iter().any(|f| *f == "--backup-cart") {
+        s.set_cart(cargosat_core::CartKind::Backup(cargosat_core::BackupSize::Mbit32));
+    }
     s.bus.cdb.trace = flags.iter().any(|f| *f == "--trace-cd");
     let trace = flags.iter().any(|f| *f == "--trace");
     s.trace = trace;

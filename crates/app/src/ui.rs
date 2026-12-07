@@ -30,6 +30,10 @@ impl<A> Row<A> {
     pub fn value(text: impl Into<String>, value: impl Into<String>, action: A) -> Row<A> {
         Row { text: text.into(), value: value.into(), value_color: VALUE, action: Some(action), style: Style::Normal }
     }
+    /// Greyed-out setting that can't be changed in the current state.
+    pub fn disabled(text: impl Into<String>, value: impl Into<String>) -> Row<A> {
+        Row { text: text.into(), value: value.into(), value_color: DIM, action: None, style: Style::Normal }
+    }
     pub fn section(text: impl Into<String>) -> Row<A> {
         Row { text: text.into(), value: String::new(), value_color: VALUE, action: None, style: Style::Section }
     }
@@ -202,6 +206,7 @@ pub fn draw<A>(buf: &mut [u32], w: usize, h: usize, page: &Page<A>, st: &ListSta
             fill(buf, w, h, x0, ry, 2 * s, l.row_h, TITLE);
         }
         let (color, indent) = match row.style {
+            Style::Normal if row.action.is_none() => (DIM, 4 * s),
             Style::Normal => (if focused { 0xFFFFFF } else { TEXT }, 4 * s),
             Style::Section => (TITLE, 2 * s),
             Style::Info => (DIM, 4 * s),

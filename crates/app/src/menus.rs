@@ -4,10 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cargosat_core::{CartKind, Deinterlace, Region, MAX_PLAYERS};
+use cargosat_core::{BackupSize, Deinterlace, Region, MAX_PLAYERS};
 use winit::keyboard::KeyCode;
 
-use crate::config::{self, EntryKind, RegionPref};
+use crate::config::{self, CartPref, EntryKind, RegionPref};
 use crate::input::{self, Device, PadChoice, BUTTONS, NUM_BUTTONS};
 use crate::ui::{self, Layout, ListState, Page, Row};
 use crate::App;
@@ -31,6 +31,7 @@ pub enum Action {
     Quit,
     SystemDialog,
     BiosOnly,
+    SystemSettings,
     Open(PathBuf),
     Enter(Option<PathBuf>),
     Players,
@@ -42,6 +43,7 @@ pub enum Action {
     ResetBindings,
     Region,
     Cart,
+    BackupCart,
     Frameskip,
     ShowFps,
     Deinterlace,
@@ -61,6 +63,7 @@ impl Action {
                 | Action::Device
                 | Action::Region
                 | Action::Cart
+                | Action::BackupCart
                 | Action::Frameskip
                 | Action::ShowFps
                 | Action::Deinterlace
@@ -124,6 +127,14 @@ fn yes_no(b: bool) -> &'static str {
         "< Yes >"
     } else {
         "< No >"
+    }
+}
+
+fn ui_size(bytes: usize) -> String {
+    if bytes >= 0x100000 {
+        format!("{} MB", bytes / 0x100000)
+    } else {
+        format!("{} KB", bytes / 0x400)
     }
 }
 
@@ -283,7 +294,7 @@ impl App {
         if self.cfg.bios.is_some() {
             lines.push(format!("BIOS: {}", self.bios_label()));
         } else {
-            lines.push("BIOS not found: pick it in \"Load a game\" or drop it here.".into());
+            lines.push("BIOS not found: pick it in \"Start a game\" or drop it here.".into());
         }
         let mut rows = Vec::new();
         if self.sys.is_some() {
@@ -291,6 +302,7 @@ impl App {
             rows.push(Row::button("Reset the console", Action::Reset));
         }
         rows.push(Row::button("Start a game", Action::GoLoad));
+        rows.push(Row::button("System settings (saves)", Action::SystemSettings));
         rows.push(Row::button("Configure the controllers", Action::GoController));
         rows.push(Row::button("Options", Action::GoOptions));
         if self.plat.file_dialogs {
@@ -345,7 +357,7 @@ impl App {
             None => "Locations".into(),
         };
         Page {
-            title: "Load a game".into(),
+            title: "Start a game".into(),
             lines: vec![format!("Folder: {where_}"), "Formats: CUE/BIN, ISO, BIN. A 512 KB file is treated as a BIOS.".into()],
             rows,
             hint: "Enter: open   Backspace: parent folder   Esc: menu".into(),
@@ -452,9 +464,10 @@ impl App {
             RegionPref::Fixed(Region::Europe) => "< Europe (PAL) >",
         };
         let cart = match self.cfg.cart {
-            CartKind::Ram4MB => "< 4 MB RAM >",
-            CartKind::Ram1MB => "< 1 MB RAM >",
-            CartKind::None => "< None >",
+            CartPref::Auto => "< Automatic >",
+            CartPref::Ram4MB => "< 4 MB RAM >",
+            CartPref::Ram1MB => "< 1 MB RAM >",
+            CartPref::None => "< None >",
         };
         let deinterlace = match self.cfg.deinterlace {
             Deinterlace::Adaptive => "< Motion adaptive >",
@@ -465,18 +478,21 @@ impl App {
         let mut rows = vec![
             Row::value("Console region", region, Action::Region),
             Row::value("Expansion cartridge", cart, Action::Cart),
+        ];
+        rows.extend(self.cart_rows());
+        rows.extend([
             Row::value("Skip frames when the machine is slow", yes_no(self.cfg.frameskip), Action::Frameskip),
             Row::value("Show frames per second", yes_no(self.cfg.show_fps), Action::ShowFps),
             Row::value("High-resolution interlaced modes", deinterlace, Action::Deinterlace),
             Row::value("Volume", format!("< {}% >", self.cfg.volume), Action::Volume),
-        ];
+        ]);
         if self.plat.file_dialogs {
             let fs = self.window.as_ref().map(|w| w.fullscreen().is_some()).unwrap_or(false);
             rows.push(Row::value("Fullscreen", yes_no(fs), Action::Fullscreen));
         }
         rows.push(Row::value("On-screen touch controls", yes_no(self.touch.enabled), Action::Touch));
         rows.push(Row::value("BIOS", self.bios_label(), Action::PickBios).color(if self.cfg.bios.is_some() { ui::VALUE } else { ui::WARN }));
-        rows.push(Row::info("Region and cartridge take effect the next time a game is started."));
+        rows.push(Row::info("Region and cartridges take effect the next time a game is started."));
         rows.push(Row::button("Back", Action::GoMain));
         Page {
             title: "Options".into(),
@@ -485,6 +501,42 @@ impl App {
             hint: "Left/Right or Enter: change value   Esc: menu".into(),
             banner: None,
         }
+    }
+
+    /// Explanations under the expansion cartridge setting, then the backup
+    /// cartridge setting (both share the single cartridge slot).
+    fn cart_rows(&self) -> Vec<Row<Action>> {
+        let backup = self.cfg.backup_cart;
+        let saved = |s: BackupSize| self.cfg.backup_cart_path(s).exists();
+        let any_saved = BackupSize::ALL.into_iter().any(saved);
+        let mut rows = vec![Row::info(match (self.cfg.cart, backup) {
+            (CartPref::Auto, Some(_)) => "Extended RAM when required, backup cartridge otherwise.",
+            (CartPref::Auto, None) => "Expansion cart. only.",
+            (CartPref::None, Some(_)) => "Backup cartridge.",
+            (CartPref::None, None) => "No expansion cart.",
+            _ => "The console has a single slot: no backup cartridge.",
+        })];
+        if self.cfg.cart.fixed_ram() {
+            rows.push(Row::disabled("Backup cartridge", "Internal memory only"));
+            if any_saved {
+                rows.push(Row::info("The current saves are kept for when it is inserted again."));
+            }
+            return rows;
+        }
+        let value = match backup {
+            Some(s) => format!("< {} Mbit ({}) >", s.mbit(), ui_size(s.bytes())),
+            None => "< None >".into(),
+        };
+        rows.push(Row::value("Backup cartridge", value, Action::BackupCart));
+        rows.push(Row::info(match backup {
+            Some(s) if saved(s) => "Saves found.",
+            Some(_) if any_saved => "New empty cartridge.",
+            Some(_) => "New empty cartridge.",
+            None if any_saved => "Internal memory only. The cartridge saves are kept for later.",
+            None => "Internal memory only.",
+			_ => "The console has a single slot: no expansion cartridge.",
+        }));
+        rows
     }
 
     // ------------------------------------------------------------------
@@ -634,6 +686,7 @@ impl App {
             Action::Quit => self.quit = true,
             Action::SystemDialog => self.open_dialog(),
             Action::BiosOnly => self.boot(None),
+            Action::SystemSettings => self.boot_system_settings(),
             Action::Open(p) => self.open_file(p),
             Action::Enter(dir) => {
                 self.set_dir(dir);
@@ -708,9 +761,16 @@ impl App {
                 self.cfg.save();
             }
             Action::Cart => {
-                const ORDER: [CartKind; 3] = [CartKind::Ram4MB, CartKind::Ram1MB, CartKind::None];
-                let i = ORDER.iter().position(|c| *c == self.cfg.cart).unwrap_or(0) as i32;
-                self.cfg.cart = ORDER[(i + d).rem_euclid(3) as usize];
+                let n = CartPref::ALL.len() as i32;
+                let i = CartPref::ALL.iter().position(|c| *c == self.cfg.cart).unwrap_or(0) as i32;
+                self.cfg.cart = CartPref::ALL[(i + d).rem_euclid(n) as usize];
+                self.cfg.save();
+            }
+            Action::BackupCart => {
+                let order: Vec<Option<BackupSize>> =
+                    std::iter::once(None).chain(BackupSize::ALL.into_iter().map(Some)).collect();
+                let i = order.iter().position(|s| *s == self.cfg.backup_cart).unwrap_or(0) as i32;
+                self.cfg.backup_cart = order[(i + d).rem_euclid(order.len() as i32) as usize];
                 self.cfg.save();
             }
             Action::Frameskip => {

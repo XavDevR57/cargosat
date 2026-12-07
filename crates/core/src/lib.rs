@@ -17,7 +17,7 @@ pub mod smpc;
 pub mod vdp1;
 pub mod vdp2;
 
-pub use cart::CartKind;
+pub use cart::{ram_cart_for_product, BackupSize, CartKind};
 pub use disc::DiscError;
 pub use saturn::{region_for_areas, DiscInfo, Saturn};
 pub use smpc::{button, Region, MAX_PLAYERS};

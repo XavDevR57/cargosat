@@ -47,17 +47,27 @@ right-click = back), the keyboard (arrows, Enter, Escape), a gamepad (D-pad, A =
 B = back) or touch (drag to scroll). In game, **Escape** (or Select/Guide on a gamepad,
 or the on-screen MENU button) pauses the game and reopens the menu.
 
-- **Load a game**: built-in file browser (folders, CUE/ISO/BIN discs,
+- **Start a game**: built-in file browser (folders, CUE/ISO/BIN discs,
   drives on Windows), recent games, the system file dialog, or booting without a disc
   (BIOS menu). Choosing a 512 KB file registers it as the BIOS.
+- **Memory manager (saves)**: boots the BIOS with L held, which opens its system
+  settings; "Memory Manager" there lists, copies and deletes the saves of the console
+  and of the backup cartridge.
 - **Configure the controllers**: set the number of players (1 to 12), then for each
   player choose the gamepad that drives it (automatic, a specific connected gamepad, or
   none for keyboard only) and its bindings. Pick which bindings to show (keyboard or
   gamepad) with Left/Right, then a Saturn button, and press the key or gamepad button you
   want (Escape cancels, Delete clears). "Configure all buttons in a row" walks through all
   13 buttons. Pressed buttons are shown in green, for testing.
-- **Options**: region, cartridge, frame skipping, FPS display, volume, fullscreen,
-  touch controls, BIOS.
+- **Options**: region, cartridge and backup cartridge capacity, frame skipping, FPS
+  display, volume, fullscreen, touch controls, BIOS.
+
+The console has a single cartridge slot. By default it holds a 32 Mbit backup memory
+cartridge for saves, except for the games that need extended RAM (X-Men vs. Street
+Fighter, King of Fighters '96, Metal Slug...), which get the 1 or 4 MB RAM cartridge
+instead ("Expansion cartridge: Automatic"). The backup cartridge capacity (none, 4, 8, 16
+or 32 Mbit) is set in the options; it is unavailable when a RAM cartridge is forced.
+Changing cartridges never deletes saves: each capacity has its own file.
 
 You can also run `cargosat game.cue` directly, or drag and drop a game or a BIOS onto
 the window. The BIOS is also searched for automatically (executable folder, current
@@ -78,7 +88,7 @@ Default controls (player 1, can be changed in the menu):
 | A S D | X Y Z |
 | Q / E | L / R |
 | Escape | Menu |
-| F1 | Load a game |
+| F1 | Start a game |
 | F2 | Restart the console |
 | F3 | Pause |
 | Tab (hold) | Fast forward |
@@ -96,8 +106,9 @@ multitap is plugged into port 2 (players 2 to 7); with 8 to 12 players, one mult
 each port (players 1 to 6, then 7 to 12). Only games that support the multitap (for
 example Saturn Bomberman, or Guardian Heroes in versus mode) see the extra players.
 
-Saves (the console's internal RAM) are written to the configuration folder:
-`%APPDATA%\cargosat` (Windows), `~/.config/cargosat` (Linux).
+Saves are written to the configuration folder, `%APPDATA%\cargosat` (Windows) or
+`~/.config/cargosat` (Linux): `backup_ram.bin` for the console's internal memory and
+`backup_cart_<N>mbit.bin` for the backup cartridge (one file per capacity).
 
 ### Configuration (`config.txt`)
 
@@ -105,7 +116,8 @@ Everything can be set from the menu; the file stays readable and can be edited b
 
 ```
 region = auto        # auto, jp, us, eu
-cart = ram4          # 4 MB RAM cartridge (ram4), 1 MB (ram1) or none (none)
+cartridge = auto     # extended RAM: auto (when the game needs it), ram4, ram1, none
+backup_cart_mbit = 32  # backup cartridge capacity: none, 4, 8, 16 or 32
 frameskip = true     # skip drawing frames when the machine is too slow
 volume = 100
 players = 4          # 1 to 12 (multitaps beyond 2)

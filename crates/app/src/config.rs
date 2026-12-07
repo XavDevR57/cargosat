@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use cargosat_core::{CartKind, Deinterlace, Region, MAX_PLAYERS};
+use cargosat_core::{ram_cart_for_product, BackupSize, CartKind, Deinterlace, Region, MAX_PLAYERS};
 
 use crate::input::{self, Bindings, PadChoice};
 
@@ -13,6 +13,43 @@ pub enum RegionPref {
     Fixed(Region),
 }
 
+/// Extended RAM cartridge inserted when a game starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CartPref {
+    /// The extended RAM a game needs, if any.
+    Auto,
+    Ram4MB,
+    Ram1MB,
+    None,
+}
+
+impl CartPref {
+    pub const ALL: [CartPref; 4] = [CartPref::Auto, CartPref::Ram4MB, CartPref::Ram1MB, CartPref::None];
+
+    /// The slot always holds extended RAM: no backup cartridge.
+    pub fn fixed_ram(self) -> bool {
+        matches!(self, CartPref::Ram4MB | CartPref::Ram1MB)
+    }
+
+    fn to_config(self) -> &'static str {
+        match self {
+            CartPref::Auto => "auto",
+            CartPref::Ram4MB => "ram4",
+            CartPref::Ram1MB => "ram1",
+            CartPref::None => "none",
+        }
+    }
+
+    fn parse(v: &str) -> CartPref {
+        match v.to_ascii_lowercase().as_str() {
+            "ram4" | "4mb" => CartPref::Ram4MB,
+            "ram1" | "1mb" => CartPref::Ram1MB,
+            "none" | "backup" => CartPref::None,
+            _ => CartPref::Auto,
+        }
+    }
+}
+
 pub const MAX_RECENT: usize = 8;
 
 #[derive(Clone)]
@@ -20,7 +57,9 @@ pub struct Config {
     pub dir: PathBuf,
     pub bios: Option<PathBuf>,
     pub region: RegionPref,
-    pub cart: CartKind,
+    pub cart: CartPref,
+    /// Backup memory cartridge, unless the slot holds extended RAM.
+    pub backup_cart: Option<BackupSize>,
     pub last_dir: Option<PathBuf>,
     pub frameskip: bool,
     pub show_fps: bool,
@@ -62,12 +101,30 @@ impl Config {
         self.dir.join("backup_ram.bin")
     }
 
+    /// One file per capacity, so changing it never loses saves.
+    pub fn backup_cart_path(&self, size: BackupSize) -> PathBuf {
+        self.dir.join(format!("backup_cart_{}mbit.bin", size.mbit()))
+    }
+
+    /// Cartridge to insert for a game (`product` from the disc header, None
+    /// when booting without a disc).
+    pub fn cart_for(&self, product: Option<&str>) -> CartKind {
+        let backup = self.backup_cart.map_or(CartKind::None, CartKind::Backup);
+        match self.cart {
+            CartPref::Auto => product.and_then(ram_cart_for_product).unwrap_or(backup),
+            CartPref::Ram4MB => CartKind::Ram4MB,
+            CartPref::Ram1MB => CartKind::Ram1MB,
+            CartPref::None => backup,
+        }
+    }
+
     pub fn load(dir: PathBuf) -> Config {
         let mut c = Config {
             dir,
             bios: None,
             region: RegionPref::Auto,
-            cart: CartKind::Ram4MB,
+            cart: CartPref::Auto,
+            backup_cart: Some(BackupSize::Mbit32),
             last_dir: None,
             frameskip: true,
             show_fps: false,
@@ -80,6 +137,7 @@ impl Config {
             bindings: Bindings::defaults(),
         };
         let mut binding_entries = Vec::new();
+        let (mut cart, mut legacy_cart) = (None, None);
         let text = fs::read_to_string(c.path()).unwrap_or_default();
         for line in text.lines() {
             let line = line.trim();
@@ -98,11 +156,12 @@ impl Config {
                         _ => RegionPref::Auto,
                     }
                 }
-                "cart" => {
-                    c.cart = match v.to_ascii_lowercase().as_str() {
-                        "none" => CartKind::None,
-                        "ram1" | "1mb" => CartKind::Ram1MB,
-                        _ => CartKind::Ram4MB,
+                "cartridge" => cart = Some(CartPref::parse(v)),
+                "cart" => legacy_cart = Some(CartPref::parse(v)),
+                "backup_cart_mbit" => {
+                    c.backup_cart = match v.to_ascii_lowercase().as_str() {
+                        "0" | "none" => None,
+                        _ => Some(v.parse().ok().and_then(BackupSize::from_mbit).unwrap_or(BackupSize::Mbit32)),
                     }
                 }
                 "last_dir" if !v.is_empty() => c.last_dir = Some(PathBuf::from(v)),
@@ -129,6 +188,8 @@ impl Config {
             }
         }
         c.bindings = Bindings::from_entries(&binding_entries);
+        // Older versions always wrote "cart = ram4", their default.
+        c.cart = cart.or(legacy_cart.filter(|p| *p != CartPref::Ram4MB)).unwrap_or(CartPref::Auto);
         c
     }
 
@@ -145,19 +206,16 @@ impl Config {
             RegionPref::Fixed(Region::NorthAmerica) => "us",
             RegionPref::Fixed(Region::Europe) => "eu",
         };
-        let cart = match self.cart {
-            CartKind::None => "none",
-            CartKind::Ram1MB => "ram1",
-            CartKind::Ram4MB => "ram4",
-        };
         let p = |o: &Option<PathBuf>| o.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         let mut s = String::new();
         s += "# CargoSat settings\n";
         s += &format!("bios = {}\n", p(&self.bios));
         s += "# region: auto, jp, us, eu\n";
         s += &format!("region = {region}\n");
-        s += "# cart: ram4 (4 MB extended RAM), ram1, none\n";
-        s += &format!("cart = {cart}\n");
+        s += "# extended RAM cartridge: auto (when the game needs it), ram4, ram1, none\n";
+        s += &format!("cartridge = {}\n", self.cart.to_config());
+        s += "# backup memory cartridge capacity in Mbit, used when the slot holds no RAM: none, 4, 8, 16, 32\n";
+        s += &format!("backup_cart_mbit = {}\n", self.backup_cart.map_or("none".to_string(), |b| b.mbit().to_string()));
         s += &format!("frameskip = {}\n", self.frameskip);
         s += &format!("show_fps = {}\n", self.show_fps);
         s += "# deinterlace (448/480/512-line modes): adaptive, blend, bob, weave\n";

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cargosat_core::{region_for_areas, Region, Saturn, MAX_PLAYERS};
+use cargosat_core::{button, region_for_areas, CartKind, Region, Saturn, MAX_PLAYERS};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -91,10 +91,16 @@ struct App {
     fps_time: Instant,
     fps: f32,
     last_backup_check: Instant,
+    /// Save file of the inserted backup memory cartridge.
+    cart_backup_path: Option<PathBuf>,
+    /// Frames during which L stays held on pad 1 (memory manager boot).
+    hold_l: u32,
     quit: bool,
 }
 
 const MESSAGE_TIME: Duration = Duration::from_secs(4);
+/// The BIOS checks L/R while it starts, then shows the system settings.
+const MEMORY_MANAGER_HOLD: u32 = 240;
 const MENU_TICK: Duration = Duration::from_millis(16);
 
 impl App {
@@ -146,6 +152,8 @@ impl App {
             fps_time: now,
             fps: 0.0,
             last_backup_check: now,
+            cart_backup_path: None,
+            hold_l: 0,
             quit: false,
         };
         app.locate_bios();
@@ -198,16 +206,17 @@ impl App {
             RegionPref::Auto => Region::NorthAmerica,
         };
         let mut sys = Saturn::new(bios, default_region);
-        sys.set_cart(self.cfg.cart);
         sys.set_players(self.cfg.players);
         sys.bus.vdp2.deinterlace = self.cfg.deinterlace;
         if let Ok(data) = std::fs::read(self.cfg.backup_path()) {
             sys.load_backup_ram(&data);
         }
         let mut name = "BIOS".to_string();
+        let mut product = None;
         if let Some(p) = &disc {
             match sys.load_disc(p) {
                 Ok(info) => {
+                    product = Some(info.product.clone());
                     if self.cfg.region == RegionPref::Auto {
                         sys.set_region(region_for_areas(&info.areas, default_region));
                     }
@@ -232,6 +241,19 @@ impl App {
                 }
             }
         }
+        let cart = self.cfg.cart_for(product.as_deref());
+        sys.set_cart(cart);
+        self.cart_backup_path = match cart {
+            CartKind::Backup(size) => {
+                let path = self.cfg.backup_cart_path(size);
+                if let Ok(data) = std::fs::read(&path) {
+                    sys.load_cart_backup(&data);
+                }
+                Some(path)
+            }
+            _ => None,
+        };
+        self.hold_l = 0;
         self.sys = Some(sys);
         self.game_name = name;
         self.paused = false;
@@ -259,11 +281,26 @@ impl App {
         }
     }
 
+    /// Boots the BIOS with L held, which opens its system settings (memory
+    /// manager, language, clock).
+    fn boot_system_settings(&mut self) {
+        self.boot(None);
+        if self.sys.is_some() {
+            self.hold_l = MEMORY_MANAGER_HOLD;
+        }
+    }
+
     fn save_backup(&mut self) {
         if let Some(sys) = self.sys.as_mut() {
             if sys.take_backup_dirty() {
                 let _ = std::fs::create_dir_all(&self.cfg.dir);
                 let _ = std::fs::write(self.cfg.backup_path(), sys.backup_ram());
+            }
+            if let Some(path) = &self.cart_backup_path {
+                if sys.take_cart_backup_dirty() {
+                    let _ = std::fs::create_dir_all(&self.cfg.dir);
+                    let _ = std::fs::write(path, sys.cart_backup());
+                }
             }
         }
     }
@@ -437,6 +474,10 @@ impl App {
         let behind = now.saturating_duration_since(self.next_frame);
         if behind > Duration::from_millis(250) {
             self.next_frame = now;
+        }
+        if self.hold_l > 0 {
+            self.hold_l -= 1;
+            self.pad_state[0] |= button::L;
         }
         for p in 0..self.cfg.players {
             sys.set_pad(p, self.pad_state[p]);
@@ -764,7 +805,7 @@ impl ApplicationHandler for App {
         if let Some(g) = self.plat.initial_game.take() {
             self.boot(Some(g));
         } else if self.cfg.bios.is_none() {
-            self.say("BIOS not found: pick it in \"Load a game\" or drop it onto the window");
+            self.say("BIOS not found: pick it in \"Start a game\" or drop it onto the window");
         }
         self.next_frame = Instant::now();
         self.update_title();
