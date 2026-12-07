@@ -29,7 +29,7 @@ On Linux, first install: `libasound2-dev libudev-dev libgtk-3-dev pkg-config`
 
 ### Android
 
-Requirements: Android SDK + NDK, `cargo install cargo-apk`, then:
+Requirements: Android SDK + NDK, then:
 
 ```
 cargo install cargo-apk
@@ -40,45 +40,46 @@ cargo-apk build --release -p cargosat --lib
 Copy the BIOS and your games to
 `Android/data/org.cargosat.emu/files/` (reachable over USB) or to `/sdcard/Saturn/`.
 
-## Usage
+## User guide
 
-At startup the **main menu** is shown. It can be driven with the mouse (click, wheel,
-right-click = back), the keyboard (arrows, Enter, Escape), a gamepad (D-pad, A = confirm,
-B = back) or touch (drag to scroll). In game, **Escape** (or Select/Guide on a gamepad,
-or the on-screen MENU button) pauses the game and reopens the menu.
+### First start
 
-- **Start a game**: built-in file browser (folders, CUE/ISO/BIN discs,
-  drives on Windows), recent games, the system file dialog, or booting without a disc
-  (BIOS menu). Choosing a 512 KB file registers it as the BIOS.
-- **Memory manager (saves)**: boots the BIOS with L held, which opens its system
-  settings; "Memory Manager" there lists, copies and deletes the saves of the console
-  and of the backup cartridge.
-- **Configure the controllers**: set the number of players (1 to 12), then for each
-  player choose the gamepad that drives it (automatic, a specific connected gamepad, or
-  none for keyboard only) and its bindings. Pick which bindings to show (keyboard or
-  gamepad) with Left/Right, then a Saturn button, and press the key or gamepad button you
-  want (Escape cancels, Delete clears). "Configure all buttons in a row" walks through all
-  13 buttons. Pressed buttons are shown in green, for testing.
-- **Options**: region, cartridge and backup cartridge capacity, frame skipping, FPS
-  display, volume, fullscreen, touch controls, BIOS.
+1. Start `cargosat`. The **main menu** appears.
+2. If the menu says "BIOS not found", open **Start a game**, browse to your BIOS file
+   (512 KB) and select it, or drag and drop it onto the window. It is remembered.
+   The BIOS is also found automatically when it sits next to the executable, in the
+   current folder or in the configuration folder, or with `--bios path/bios.bin`.
+3. Open **Start a game** and choose a game (`.cue`, `.iso` or `.bin`). The console
+   region is picked automatically from the disc.
 
-The console has a single cartridge slot. By default it holds a 32 Mbit backup memory
-cartridge for saves, except for the games that need extended RAM (X-Men vs. Street
-Fighter, King of Fighters '96, Metal Slug...), which get the 1 or 4 MB RAM cartridge
-instead ("Expansion cartridge: Automatic"). The backup cartridge capacity (none, 4, 8, 16
-or 32 Mbit) is set in the options; it is unavailable when a RAM cartridge is forced.
-Changing cartridges never deletes saves: each capacity has its own file.
+You can also start a game directly with `cargosat game.cue`, or drag and drop a game
+onto the window.
 
-You can also run `cargosat game.cue` directly, or drag and drop a game or a BIOS onto
-the window. The BIOS is also searched for automatically (executable folder, current
-folder, configuration folder) or can be passed with `--bios path/bios.bin`.
-The console region is picked automatically from the disc.
+### The menus
 
-During play, moving the mouse (or touching the top-right corner) shows translucent
-buttons in the top-right corner: volume down, mute, volume up and fullscreen. The mouse
-wheel over them changes the volume. They fade out after a few seconds.
+The menus work with the mouse (click, wheel, right-click = back), the keyboard (arrows,
+Enter, Escape), a gamepad (D-pad, A = confirm, B = back) or touch (drag to scroll).
+Settings shown as `< value >` change with Left/Right or Enter.
 
-Default controls (player 1, can be changed in the menu):
+- **Start a game**: built-in file browser (folders, CUE/ISO/BIN discs, drives on
+  Windows), recent games, the system file dialog, or booting without a disc (BIOS
+  menu: CD player, settings). Choosing a 512 KB file registers it as the BIOS.
+- **System settings (saves)**: boots the BIOS with L held, which opens its "System
+  Settings" screen. Choose **Memory Manager** there to list, copy or delete the saves
+  of the console and of the backup cartridge (see [Saves](#saves)).
+- **Configure the controllers**: number of players, gamepads and bindings (see
+  [Controllers](#controllers)).
+- **Options**: console region, cartridges, frame skipping, FPS display, interlaced
+  modes, volume, fullscreen, touch controls, BIOS.
+- **Resume game** / **Reset the console**: shown while a game is running.
+
+### Playing
+
+- **Escape** (or Select/Guide on a gamepad, or the on-screen MENU button) pauses the
+  game and opens the menu; Escape again resumes it.
+- Moving the mouse (or touching the top-right corner) shows translucent buttons in the
+  top-right corner: volume down, mute, volume up and fullscreen. The mouse wheel over
+  them changes the volume. They fade out after a few seconds.
 
 | Key | Action |
 |---|---|
@@ -95,20 +96,77 @@ Default controls (player 1, can be changed in the menu):
 | F10 | Show FPS |
 | F11 or Alt+Enter | Fullscreen |
 
-Gamepads (XInput, DirectInput, evdev) are detected automatically. Each gamepad drives one
-player: players set to "automatic" take the connected gamepads in connection order, after
-the gamepads explicitly chosen for other players. `cargosat --list-gamepads` prints the
-detected gamepads and the buttons being pressed (diagnostics). On Android, touch controls
-are drawn over the game and drive player 1.
+The Saturn pad keys above are player 1's defaults; they can be changed in the menu.
+
+### Controllers
+
+Gamepads (XInput, DirectInput, evdev) are detected automatically. In **Configure the
+controllers**:
+
+1. Set the **number of players** (1 to 12).
+2. Choose a **player**, then the **gamepad** that drives it: automatic, a specific
+   connected gamepad, or none (keyboard only). Each gamepad drives a single player;
+   players set to automatic take the remaining gamepads in connection order.
+3. **Bindings shown** switches between the keyboard and gamepad bindings of that player.
+   It follows the player's controller automatically (gamepad when one is assigned and
+   connected, keyboard otherwise) and can still be changed by hand.
+4. Select a Saturn button and press the key or gamepad button you want (Escape
+   cancels, Delete clears). "Configure all buttons in a row" walks through all 13
+   buttons. Pressed buttons are shown in green, for testing.
 
 Players 1 and 2 are plugged into the console ports. With 3 to 7 players, a 6Player
 multitap is plugged into port 2 (players 2 to 7); with 8 to 12 players, one multitap on
 each port (players 1 to 6, then 7 to 12). Only games that support the multitap (for
 example Saturn Bomberman, or Guardian Heroes in versus mode) see the extra players.
 
-Saves are written to the configuration folder, `%APPDATA%\cargosat` (Windows) or
-`~/.config/cargosat` (Linux): `backup_ram.bin` for the console's internal memory and
-`backup_cart_<N>mbit.bin` for the backup cartridge (one file per capacity).
+`cargosat --list-gamepads` prints the detected gamepads and the buttons being pressed
+(diagnostics). On Android, touch controls are drawn over the game and drive player 1.
+
+### Saves
+
+Games save to the Saturn's backup memory, exactly as on the real console:
+
+- **Internal memory** (32 KB) is always present.
+- A **backup cartridge** adds 4, 8, 16 or 32 Mbit (512 KB to 4 MB). Games and the BIOS
+  memory manager show it as "Cartridge Memory".
+
+The console has a single cartridge slot, shared with the extended RAM cartridges some
+games need. Two settings in **Options** decide what goes in the slot when a game starts:
+
+| Expansion cartridge | Backup cartridge | Slot contents |
+|---|---|---|
+| Automatic (default) | 32 Mbit (default) or another capacity | RAM for the games that need it (X-Men vs. Street Fighter, King of Fighters '96, Metal Slug...), the backup cartridge for all the others |
+| Automatic | None | RAM for the games that need it, empty otherwise |
+| None | a capacity | Always the backup cartridge |
+| None | None | Empty: internal memory only |
+| 4 MB RAM or 1 MB RAM | unavailable ("Internal memory only") | Always that RAM cartridge |
+
+Settings take effect the next time a game is started.
+
+**Changing cartridges never deletes saves.** Each capacity is a separate cartridge with
+its own file; choosing another capacity, None, or a RAM cartridge only takes it out of
+the slot, and its saves come back when it is inserted again. The line under the setting
+says whether the chosen cartridge already holds saves or is new and empty.
+
+To move saves between the internal memory and the cartridge, or delete them, use
+**System settings (saves)** in the main menu, then **Memory Manager**.
+
+**Where the files are**: in the configuration folder.
+
+| System | Folder |
+|---|---|
+| Windows | `%APPDATA%\cargosat` (`C:\Users\<name>\AppData\Roaming\cargosat`) |
+| Linux | `~/.config/cargosat` (or `$XDG_CONFIG_HOME/cargosat`) |
+| Android | the application's internal data folder |
+
+| File | Contents |
+|---|---|
+| `backup_ram.bin` | Internal memory |
+| `backup_cart_<N>mbit.bin` | Backup cartridge of N Mbit, created at its first save |
+| `config.txt` | Settings |
+
+Saves are written to disk at most 3 seconds after the game saves, and when changing
+games or quitting. To back up your saves, copy these files while CargoSat is closed.
 
 ### Configuration (`config.txt`)
 
@@ -138,6 +196,7 @@ p1_pad_up = DPadUp,LeftStickY+    # gamepad: buttons and stick directions
 | `vdp2.rs` | VDP2: NBG0-3, RBG0 (rotation), windows, priorities, transparency |
 | `cdblock.rs`, `disc.rs` | CD drive (CD block HLE), CUE/ISO/BIN images, CD audio |
 | `m68k.rs`, `scsp.rs` | 68EC000 + SCSP (32 voices, FM, envelopes, LFO, timers, DMA) |
+| `cart.rs` | Cartridge slot: extended RAM, backup memory |
 | `bus.rs`, `saturn.rs` | Memory map, SCU DMA, per-line scheduler |
 
 Scheduling: both SH-2s advance in 64-cycle slices. The SCSP and the 68k advance one
