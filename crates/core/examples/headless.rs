@@ -31,6 +31,7 @@ fn main() {
     let trace = flags.iter().any(|f| *f == "--trace");
     s.trace = trace;
     s.bus.smpc.trace = flags.iter().any(|f| *f == "--trace-smpc");
+    s.bus.trace_dma = flags.iter().any(|f| *f == "--trace-dma");
     s.bus.vdp2.deinterlace = match flags.iter().find_map(|f| f.strip_prefix("--deinterlace=")) {
         Some("weave") => cargosat_core::Deinterlace::Weave,
         Some("bob") => cargosat_core::Deinterlace::Bob,

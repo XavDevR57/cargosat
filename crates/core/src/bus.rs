@@ -51,6 +51,8 @@ pub struct Bus {
     /// Slave SH-2 external interrupt (level, vector), cleared on acknowledge.
     pub slave_irl: u8,
     pub slave_vec: u8,
+    /// Print SCU DMA transfers to stderr (debugging).
+    pub trace_dma: bool,
     wait: u32,
 }
 
@@ -95,6 +97,7 @@ impl Bus {
             sinit: false,
             slave_irl: 0,
             slave_vec: 0,
+            trace_dma: false,
             wait: 0,
         }
     }
@@ -367,6 +370,13 @@ impl Bus {
 
     fn dma_transfer(&mut self, mut src: u32, mut dst: u32, count: u32, read_add: u32, write_add: u32) -> (u32, u32) {
         let count = count.max(1);
+        if self.trace_dma {
+            eprintln!("SCU DMA {src:08X} -> {dst:08X} count={count:X} radd={read_add} wadd={write_add}");
+        }
+        let dst_align = if Self::is_bbus(dst) { 1 } else { 3 };
+        if src & 3 != 0 || dst & dst_align != 0 || count & 3 != 0 {
+            return self.dma_transfer_bytes(src, dst, count, read_add, write_add);
+        }
         let mut done = 0u32;
         if Self::is_bbus(dst) {
             while done < count {
@@ -389,6 +399,63 @@ impl Bus {
             }
         }
         (src, dst)
+    }
+
+    /// Exact transfer of `count` bytes for unaligned addresses or counts: the
+    /// source is read as aligned longwords starting at its byte offset, and the
+    /// writes use the widest access the destination alignment allows.
+    fn dma_transfer_bytes(&mut self, src: u32, mut dst: u32, count: u32, read_add: u32, write_add: u32) -> (u32, u32) {
+        let mut base = src & !3;
+        let mut sub = src & 3;
+        let mut word = self.read32_bus(base & 0x07FF_FFFC);
+        let mut next_byte = |bus: &mut Bus| -> u8 {
+            if sub == 4 {
+                base = base.wrapping_add(read_add);
+                word = bus.read32_bus(base & 0x07FF_FFFC);
+                sub = 0;
+            }
+            let b = (word >> (24 - 8 * sub)) as u8;
+            sub += 1;
+            b
+        };
+        let bbus = Self::is_bbus(dst);
+        let mut left = count;
+        while left > 0 {
+            let a = dst & 0x07FF_FFFF;
+            if bbus {
+                // 16-bit bus: halfwords advance by the write add value.
+                if a & 1 == 0 && left >= 2 {
+                    let v = u16::from_be_bytes([next_byte(self), next_byte(self)]);
+                    self.write16_slow(a, v);
+                    dst = dst.wrapping_add(write_add);
+                    left -= 2;
+                } else {
+                    let v = next_byte(self);
+                    self.write8_slow(a, v);
+                    dst = dst.wrapping_add(if write_add == 2 { 1 } else { write_add });
+                    left -= 1;
+                }
+            } else {
+                let step = |n: u32| if write_add == 0 { 0 } else { n };
+                if a & 3 == 0 && left >= 4 {
+                    let v = u32::from_be_bytes([next_byte(self), next_byte(self), next_byte(self), next_byte(self)]);
+                    self.write32_bus(a, v);
+                    dst = dst.wrapping_add(step(4));
+                    left -= 4;
+                } else if a & 1 == 0 && left >= 2 {
+                    let v = u16::from_be_bytes([next_byte(self), next_byte(self)]);
+                    self.write16_slow(a, v);
+                    dst = dst.wrapping_add(step(2));
+                    left -= 2;
+                } else {
+                    let v = next_byte(self);
+                    self.write8_slow(a, v);
+                    dst = dst.wrapping_add(step(1));
+                    left -= 1;
+                }
+            }
+        }
+        (base.wrapping_add(sub), dst)
     }
 
     fn run_scu_dma(&mut self, lvl: usize) {
@@ -528,5 +595,37 @@ impl DspBus for Bus {
     }
     fn dsp_write16(&mut self, a: u32, v: u16) {
         self.write16_slow(a & 0x07FF_FFFE, v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bus_with_pattern() -> Bus {
+        let mut b = Bus::new(Vec::new(), Region::Japan);
+        for (i, v) in b.wram_high.iter_mut().enumerate().take(0x100) {
+            *v = i as u8;
+        }
+        b
+    }
+
+    #[test]
+    fn dma_from_unaligned_source_to_vdp1() {
+        // Cotton Boomerang copies 30-byte VDP1 commands from addresses like 0x060406C6.
+        let mut b = bus_with_pattern();
+        b.dma_transfer(0x0600_0006, 0x05C0_06A0, 0x1E, 4, 2);
+        assert_eq!(b.vdp1.vram_read16(0x6A0), 0x0607);
+        assert_eq!(b.vdp1.vram_read16(0x6BC), 0x2223);
+        // Exactly 30 bytes: the next command's first word is untouched.
+        assert_eq!(b.vdp1.vram_read16(0x6BE), 0x0000);
+    }
+
+    #[test]
+    fn dma_to_unaligned_work_ram() {
+        let mut b = bus_with_pattern();
+        let (src, dst) = b.dma_transfer(0x0600_0001, 0x0600_0083, 6, 4, 2);
+        assert_eq!(&b.wram_high[0x82..0x8A], &[0x82, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x89]);
+        assert_eq!((src, dst), (0x0600_0007, 0x0600_0089));
     }
 }
