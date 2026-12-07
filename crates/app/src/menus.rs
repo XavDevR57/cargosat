@@ -152,6 +152,7 @@ impl App {
             self.menu = Some(MenuState::new(screen));
             self.fast_forward = false;
             self.touch.clear();
+            self.hud.hide();
             if let Some(a) = &self.audio {
                 a.clear();
             }

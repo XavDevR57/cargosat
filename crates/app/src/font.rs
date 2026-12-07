@@ -158,6 +158,21 @@ pub fn text_width(text: &str, scale: usize) -> usize {
 
 /// Draw `text` into a 0x00RRGGBB buffer, with a 1-pixel dark outline for legibility.
 pub fn draw_text(buf: &mut [u32], width: usize, height: usize, x: usize, y: usize, scale: usize, color: u32, text: &str) {
+    draw_text_alpha(buf, width, height, x, y, scale, color, 1.0, text);
+}
+
+/// `draw_text` blended over the buffer with opacity `alpha` (0..=1).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_alpha(buf: &mut [u32], width: usize, height: usize, x: usize, y: usize, scale: usize, color: u32, alpha: f32, text: &str) {
+    let a = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
+    let put = |p: &mut u32, c: u32| {
+        if a >= 256 {
+            *p = c;
+        } else {
+            let mix = |s: u32| ((((*p >> s) & 0xFF) * (256 - a) + ((c >> s) & 0xFF) * a) >> 8) << s;
+            *p = mix(16) | mix(8) | mix(0);
+        }
+    };
     for pass in 0..2 {
         let (col, offs): (u32, &[(isize, isize)]) = if pass == 0 {
             (0x000000, &[(-1, 0), (1, 0), (0, -1), (0, 1)])
@@ -178,7 +193,7 @@ pub fn draw_text(buf: &mut [u32], width: usize, height: usize, x: usize, y: usiz
                                     let px = cx + (bit * scale + sx) as isize;
                                     let py = y as isize + oy + (row * scale + sy) as isize;
                                     if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
-                                        buf[py as usize * width + px as usize] = col;
+                                        put(&mut buf[py as usize * width + px as usize], col);
                                     }
                                 }
                             }

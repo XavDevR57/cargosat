@@ -526,6 +526,15 @@ impl TouchPad {
         (u, dpad, v)
     }
 
+    /// Height at the top of the screen covered by the overlay's L/R buttons.
+    pub fn top_reserved(&self, w: usize, h: usize) -> f32 {
+        if !self.enabled {
+            return 0.0;
+        }
+        let (u, _, _) = Self::layout(w as f32, h as f32);
+        1.45 * u
+    }
+
     /// Current pad bits (may include `TOUCH_MENU`).
     pub fn state(&self, w: usize, h: usize) -> u16 {
         if !self.enabled {

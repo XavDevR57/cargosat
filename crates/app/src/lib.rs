@@ -3,6 +3,7 @@
 mod audio;
 mod config;
 mod font;
+mod hud;
 mod input;
 mod menus;
 mod ui;
@@ -22,6 +23,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::audio::Audio;
 use crate::config::{Config, RegionPref};
+use crate::hud::{Hud, HudButton, HudState};
 use crate::input::{nav, Gamepads, Keyboard, PadSnapshot, TouchPad, TOUCH_MENU};
 use crate::menus::{MenuState, Screen, Trigger};
 use crate::video::Scaler;
@@ -67,6 +69,14 @@ struct App {
     touch: TouchPad,
     touch_menu_prev: bool,
     menu_touch: Option<MenuTouch>,
+    /// Floating volume/fullscreen buttons shown during play.
+    hud: Hud,
+    /// Touch that started on a floating button: kept away from the touch pad.
+    hud_touch: Option<u64>,
+    /// The last presented frame shows the floating buttons.
+    hud_drawn: bool,
+    /// Volume restored by the mute button.
+    unmute_volume: u32,
     mouse_pos: (f32, f32),
     alt: bool,
     scaler: Scaler,
@@ -94,6 +104,8 @@ impl App {
             cfg.bios = Some(b.clone());
         }
         let touch = TouchPad::new(cfg.touch_overlay.unwrap_or(plat.touch));
+        let hud = Hud::new(plat.file_dialogs);
+        let unmute_volume = if cfg.volume > 0 { cfg.volume } else { 100 };
         let now = Instant::now();
         let mut app = App {
             cfg,
@@ -117,6 +129,10 @@ impl App {
             touch,
             touch_menu_prev: false,
             menu_touch: None,
+            hud,
+            hud_touch: None,
+            hud_drawn: false,
+            unmute_volume,
             mouse_pos: (0.0, 0.0),
             alt: false,
             scaler: Scaler::new(),
@@ -224,6 +240,7 @@ impl App {
         }
         self.menu = Some(MenuState::new(Screen::Main));
         self.close_menu();
+        self.hud.wake();
     }
 
     fn update_title(&self) {
@@ -404,6 +421,12 @@ impl App {
 
         let Some(sys) = self.sys.as_mut() else { return now + MENU_TICK };
         if self.paused {
+            // No frames are produced while paused: keep the floating buttons fading.
+            if self.hud.visible() || self.hud_drawn {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
             return now + MENU_TICK;
         }
         let frame_dur = Duration::from_secs_f64(1.0 / sys.frame_rate());
@@ -489,6 +512,10 @@ impl App {
             ui::draw(&mut buf, w, h, p, &m.list, l);
         } else {
             self.touch.draw(&mut buf, w, h, self.pad_state[0]);
+            let fullscreen = self.window.as_ref().is_some_and(|w| w.fullscreen().is_some());
+            let top = self.touch.top_reserved(w, h);
+            self.hud.draw(&mut buf, w, h, top, HudState { volume: self.cfg.volume, fullscreen });
+            self.hud_drawn = self.hud.visible();
             if self.cfg.show_fps || self.fast_forward {
                 let t = if self.fast_forward { format!("{:.0} FPS >>", self.fps) } else { format!("{:.0} FPS", self.fps) };
                 font::draw_text(&mut buf, w, h, 6 * scale, 6 * scale, scale, 0x40FF40, &t);
@@ -587,6 +614,42 @@ impl App {
         }
     }
 
+    fn hud_top(&self) -> f32 {
+        let (w, h) = self.window_size();
+        self.touch.top_reserved(w, h)
+    }
+
+    fn hud_hit(&self, x: f32, y: f32) -> Option<HudButton> {
+        let (w, h) = self.window_size();
+        self.hud.hit(w, h, self.hud_top(), x, y)
+    }
+
+    fn set_volume(&mut self, v: u32) {
+        self.cfg.volume = v.min(100);
+        if let Some(a) = &self.audio {
+            a.set_volume(self.cfg.volume);
+        }
+        self.cfg.save();
+    }
+
+    fn hud_action(&mut self, b: HudButton) {
+        let v = self.cfg.volume;
+        match b {
+            HudButton::VolumeDown => self.set_volume(v.saturating_sub(10)),
+            HudButton::VolumeUp => self.set_volume(v + 10),
+            HudButton::Mute if v > 0 => {
+                self.unmute_volume = v;
+                self.set_volume(0);
+            }
+            HudButton::Mute => self.set_volume(self.unmute_volume.max(10)),
+            HudButton::Fullscreen => self.toggle_fullscreen(),
+        }
+        self.hud.wake();
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
     fn toggle_fullscreen(&self) {
         if let Some(w) = &self.window {
             if w.fullscreen().is_some() {
@@ -599,6 +662,25 @@ impl App {
 
     fn handle_touch(&mut self, id: u64, phase: TouchPhase, pos: (f32, f32)) {
         if self.menu.is_none() {
+            if phase == TouchPhase::Started {
+                // A tap on a visible floating button triggers it; a touch near them reveals them.
+                let hit = self.hud_hit(pos.0, pos.1).filter(|_| self.hud.visible());
+                let (w, h) = self.window_size();
+                if pos.0 > w as f32 * 0.55 && pos.1 < self.hud_top() + h as f32 * 0.2 {
+                    self.hud.wake();
+                }
+                if let Some(b) = hit {
+                    self.hud_touch = Some(id);
+                    self.hud_action(b);
+                    return;
+                }
+            }
+            if self.hud_touch == Some(id) {
+                if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                    self.hud_touch = None;
+                }
+                return;
+            }
             match phase {
                 TouchPhase::Started | TouchPhase::Moved => self.touch.update(id, Some(pos)),
                 TouchPhase::Ended | TouchPhase::Cancelled => self.touch.update(id, None),
@@ -722,10 +804,19 @@ impl ApplicationHandler for App {
                 self.mouse_pos = p;
                 if moved && self.menu.is_some() {
                     self.menu_hover(p.0, p.1);
+                } else if moved && self.sys.is_some() {
+                    self.hud.wake();
+                    self.hud.hover = self.hud_hit(p.0, p.1);
                 }
             }
+            WindowEvent::CursorLeft { .. } => self.hud.hover = None,
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
                 if self.menu.is_none() {
+                    if button == MouseButton::Left {
+                        if let Some(b) = self.hud_hit(self.mouse_pos.0, self.mouse_pos.1) {
+                            self.hud_action(b);
+                        }
+                    }
                     return;
                 }
                 match button {
@@ -735,7 +826,15 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.menu.is_some() && !self.capturing() {
+                if self.menu.is_none() && self.hud.hover.is_some() {
+                    let up = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                    };
+                    if up != 0.0 {
+                        self.hud_action(if up > 0.0 { HudButton::VolumeUp } else { HudButton::VolumeDown });
+                    }
+                } else if self.menu.is_some() && !self.capturing() {
                     let rows = match delta {
                         MouseScrollDelta::LineDelta(_, y) => (-y * 3.0) as i32,
                         MouseScrollDelta::PixelDelta(p) => (-p.y / 20.0) as i32,

@@ -64,6 +64,10 @@ the window. The BIOS is also searched for automatically (executable folder, curr
 folder, configuration folder) or can be passed with `--bios path/bios.bin`.
 The console region is picked automatically from the disc.
 
+During play, moving the mouse (or touching the top-right corner) shows translucent
+buttons in the top-right corner: volume down, mute, volume up and fullscreen. The mouse
+wheel over them changes the volume. They fade out after a few seconds.
+
 Default controls (player 1, can be changed in the menu):
 
 | Key | Action |
