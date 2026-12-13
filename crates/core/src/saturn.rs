@@ -251,7 +251,8 @@ impl Saturn {
             }
             self.run_cycles(lc - active);
 
-            if line + 1 == vres {
+            // Once per frame: a taller display mode set during VBlank must not start a second one.
+            if line + 1 == vres && !self.bus.vdp2.vblank {
                 // VBlank-IN
                 self.bus.vdp2.vblank = true;
                 self.bus.smpc.vblank_in();

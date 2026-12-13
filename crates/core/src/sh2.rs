@@ -75,6 +75,8 @@ pub struct Sh2 {
     pub trace: bool,
     /// Print every CPU write to this longword address, 0 = off (debugging).
     pub watch: u32,
+    /// Print accepted interrupts to stderr (debugging).
+    pub trace_irq: bool,
 
     // Cache data array used as RAM (0xC0000000).
     cache_ram: Box<[u8; 4096]>,
@@ -140,6 +142,7 @@ impl Sh2 {
             nmi_line: true,
             trace: false,
             watch: 0,
+            trace_irq: false,
             cache_ram: Box::new([0; 4096]),
             ipra: 0,
             iprb: 0,
@@ -481,6 +484,9 @@ impl Sh2 {
     fn enter_exception<B: Sh2Bus>(&mut self, bus: &mut B, vector: u32, level: Option<u8>) {
         if self.trace && level.is_none() {
             eprintln!("SH2{} exception vector {vector} at pc={:08X} pr={:08X}", if self.master { 'M' } else { 'S' }, self.pc, self.pr);
+        }
+        if let (true, Some(l)) = (self.trace_irq, level) {
+            eprintln!("SH2{} irq vector {vector:02X} level {l} at pc={:08X} sr={:03X}", if self.master { 'M' } else { 'S' }, self.pc, self.sr);
         }
         self.sleeping = false;
         let sp = self.r[15].wrapping_sub(4);

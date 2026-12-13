@@ -2,7 +2,8 @@
 //! saves screenshots as PNG.
 //!
 //! `cargo run --release -p cargosat-core --example headless -- <bios> <disc.cue|none> [frames] [out_dir]
-//!  [--trace] [--trace-cd] [--trace-smpc] [--watch=HEXADDR]`
+//!  [--trace] [--trace-cd] [--trace-smpc] [--trace-dma] [--trace-irq-from=FRAME] [--watch=HEXADDR]
+//!  [--backup-cart]`
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +50,7 @@ fn main() {
         .and_then(|h| u32::from_str_radix(h, 16).ok())
         .unwrap_or(0);
     let trace_cd_from: u64 = flags.iter().find_map(|f| f.strip_prefix("--trace-cd-from=")).and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
+    let trace_irq_from: u64 = flags.iter().find_map(|f| f.strip_prefix("--trace-irq-from=")).and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
     let shots_from: u64 = flags.iter().find_map(|f| f.strip_prefix("--from=")).and_then(|v| v.parse().ok()).unwrap_or(0);
     let every: u64 = flags.iter().find_map(|f| f.strip_prefix("--every=")).and_then(|v| v.parse().ok()).unwrap_or(300);
 
@@ -73,6 +75,8 @@ fn main() {
         s.ssh2.trace = trace;
         s.msh2.watch = watch;
         s.ssh2.watch = watch;
+        s.msh2.trace_irq = f >= trace_irq_from;
+        s.bus.scu.trace = f >= trace_irq_from;
         if f == trace_cd_from {
             s.bus.cdb.trace = true;
         }

@@ -56,6 +56,8 @@ pub struct Scu {
     rsel: u32,
 
     pub dsp: Option<Box<Dsp>>,
+    /// Print VBlank interrupt events and master interrupt selection to stderr (debugging).
+    pub trace: bool,
 }
 
 impl Default for Scu {
@@ -68,6 +70,7 @@ impl Scu {
     pub fn new() -> Self {
         let mut s = Scu {
             imask: 0xBFFF,
+            trace: false,
             pending: 0,
             asserted: 0,
             abus_prohibit: 0,
@@ -124,12 +127,18 @@ impl Scu {
             self.ilevel = lev;
             self.ivec = vec;
             self.pending &= !(1 << bit);
+            if self.trace {
+                eprintln!("SCU select vec {vec:02X} level {lev} pending={:08X} imask={:04X}", self.pending, self.imask);
+            }
         }
     }
 
     /// Master SH-2 vector fetch.
     pub fn ack(&mut self) -> u8 {
         let v = self.ivec;
+        if self.trace {
+            eprintln!("SCU ack vec {v:02X} level {}", self.ilevel);
+        }
         self.imask = 0xBFFF;
         self.ilevel = 0;
         v
@@ -151,6 +160,15 @@ impl Scu {
         if which >= 16 {
             self.abus_irq_check();
         } else if (old ^ self.asserted) & self.asserted != 0 {
+            if self.trace && which < 2 {
+                eprintln!(
+                    "SCU raise {} pending={:08X} imask={:04X} ilevel={}",
+                    if which == 0 { "VBI" } else { "VBO" },
+                    self.pending,
+                    self.imask,
+                    self.ilevel
+                );
+            }
             self.pending |= 1 << which;
             self.check_dma_start_factor(which);
             self.check_master_int();
@@ -320,6 +338,9 @@ impl Scu {
             }
             0xA0 => {
                 self.imask = merge(self.imask) & 0xBFFF;
+                if self.trace {
+                    eprintln!("SCU IMS={:04X} pending={:08X} ilevel={}", self.imask, self.pending, self.ilevel);
+                }
                 self.check_master_int();
             }
             0xA4 => {
